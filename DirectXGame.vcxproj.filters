@@ -99,9 +99,6 @@
     <ClCompile Include="Engine\Water\WaterSurface.cpp">
       <Filter>ソース ファイル\Engine\Water</Filter>
     </ClCompile>
-    <ClCompile Include="Game\Lighting\HorrorLighting.cpp">
-      <Filter>ソース ファイル\Game\Lighting</Filter>
-    </ClCompile>
     <ClCompile Include="Game\Stage\src\StageLoader.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
@@ -260,9 +257,6 @@
     </ClInclude>
     <ClInclude Include="Engine\Water\WaterSurface.h">
       <Filter>ソース ファイル\Engine\Water</Filter>
-    </ClInclude>
-    <ClInclude Include="Game\Lighting\HorrorLighting.h">
-      <Filter>ソース ファイル\Game\Lighting</Filter>
     </ClInclude>
     <ClInclude Include="Game\Scenes\TemplateScene.h">
       <Filter>ヘッダー ファイル</Filter>

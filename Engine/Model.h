@@ -1,4 +1,6 @@
+// Model.h
 #pragma once
+#include "Matrix4x4.h" // Matrix4x4を使うため必須
 #include <DirectXMath.h>
 #include <DirectXTex.h>
 #include <d3d12.h>
@@ -18,25 +20,31 @@ struct MaterialData {
 	std::string textureFilePath;
 };
 
+// ★追加: 階層構造を表すNode
+struct Node {
+	Matrix4x4 localMatrix;
+	std::string name;
+	std::vector<Node> children;
+};
+
 struct ModelData {
 	std::vector<VertexData> vertices;
 	MaterialData material;
+	// ★追加: ルートノード
+	Node rootNode;
 };
 
 class Model {
 public:
-	// objPath: 例 "resources/cube.obj"
+	// objPath: 例 "resources/cube.obj" または "resources/plane.gltf"
 	bool Load(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, const std::string& objPath);
 
-	// SRV を指定のヒープ index に作成して、GPU ハンドルを保持
 	void CreateSrv(ID3D12Device* device, ID3D12DescriptorHeap* srvHeap, UINT descriptorSize, UINT heapIndex);
 
-	// rootSrvParamIndex は既定で 2（あなたの RootParameter[2] と一致）
 	void Draw(ID3D12GraphicsCommandList* cmd, UINT rootSrvParamIndex = 1);
 
 	UINT GetVertexCount() const { return static_cast<UINT>(data_.vertices.size()); }
 
-	// 必要なら外から使えるやつ
 	const D3D12_VERTEX_BUFFER_VIEW& GetVBV() const { return vbv_; }
 	D3D12_GPU_DESCRIPTOR_HANDLE GetSrvGpu() const { return srvGpu_; }
 
@@ -48,7 +56,8 @@ public:
 	static Microsoft::WRL::ComPtr<ID3D12Resource> UploadTextureData(ID3D12Resource* texture, const DirectX::ScratchImage& mipImages, ID3D12Device* device, ID3D12GraphicsCommandList* cmd);
 
 	// ------------ Assimp ローダ用 ------------
-	static ModelData LoadObj(const std::string& dir, const std::string& objFile);
+	// ★変更: LoadObj -> LoadModelFile
+	static ModelData LoadModelFile(const std::string& dir, const std::string& file);
 
 private:
 	// ------------ メンバ ------------
@@ -57,7 +66,7 @@ private:
 	D3D12_VERTEX_BUFFER_VIEW vbv_{};
 
 	Microsoft::WRL::ComPtr<ID3D12Resource> tex_;
-	Microsoft::WRL::ComPtr<ID3D12Resource> upload_; // 中間バッファ保持
+	Microsoft::WRL::ComPtr<ID3D12Resource> upload_;
 	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc_{};
 	D3D12_GPU_DESCRIPTOR_HANDLE srvGpu_{};
 	bool hasTexture_ = false;

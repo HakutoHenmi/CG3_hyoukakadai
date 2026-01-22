@@ -7,6 +7,7 @@
 #include <cstring>
 #include <numeric>
 
+#include <DirectXMath.h> // Matrix Inverse用
 #include <DirectXTex.h>
 #include <d3dcompiler.h>
 #include <d3dx12.h>
@@ -14,10 +15,11 @@
 #pragma comment(lib, "d3dcompiler.lib")
 
 using Microsoft::WRL::ComPtr;
+using namespace DirectX;
 
 namespace Engine {
 
-// ★追加: インスタンスの実体定義
+// シングルトン実体定義
 Renderer* Renderer::instance_ = nullptr;
 
 static uint32_t AlignUp(uint32_t v, uint32_t a) { return (v + (a - 1)) & ~(a - 1); }
@@ -36,10 +38,11 @@ static Matrix4x4 XMToM4(const DirectX::XMMATRIX& xm) {
 	return out;
 }
 
+static XMMATRIX M4ToXM(const Matrix4x4& m) { return XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(&m)); }
+
 Renderer::~Renderer() { Shutdown(); }
 
 bool Renderer::Initialize(WindowDX* window) {
-	// ★追加: 自分自身を記録 (GameSceneなどから使えるようにする)
 	instance_ = this;
 
 	window_ = window;
@@ -86,8 +89,7 @@ bool Renderer::Initialize(WindowDX* window) {
 		upload_[i].offset = 0;
 	}
 
-	lightCB_.ambientColor = Vector3{3.00f, 3.00, 3.00f};
-	lightCB_.spot.enabled = 0;
+	lightCB_.ambientColor = Vector3{0.1f, 0.1f, 0.1f};
 
 	if (!InitPipelines())
 		return false;
@@ -96,7 +98,6 @@ bool Renderer::Initialize(WindowDX* window) {
 	if (!InitPostProcess_())
 		return false;
 
-	// ★修正: 必ず true にする。falseだとバリアエラーやImGui真っ黒の原因になります。
 	ppEnabled_ = true;
 
 	return true;
@@ -104,8 +105,6 @@ bool Renderer::Initialize(WindowDX* window) {
 
 void Renderer::Shutdown() {
 	WaitGPU();
-
-	// ★追加: 終了時に消す
 	instance_ = nullptr;
 
 	for (uint32_t i = 0; i < kFrameCount; ++i) {
@@ -161,23 +160,23 @@ void Renderer::BeginFrame(const float clearColorRGBA[4]) {
 	// CBFrame(b0)
 	{
 		const uint32_t off = upload_[fi].Allocate(sizeof(CBFrame), 256);
-		if (off == UINT32_MAX)
-			return;
-		std::memcpy(upload_[fi].mapped + off, &cbFrame_, sizeof(CBFrame));
-		cbFrameAddr_ = upload_[fi].buffer->GetGPUVirtualAddress() + off;
+		if (off != UINT32_MAX) {
+			std::memcpy(upload_[fi].mapped + off, &cbFrame_, sizeof(CBFrame));
+			cbFrameAddr_ = upload_[fi].buffer->GetGPUVirtualAddress() + off;
+		}
 	}
 
 	// LightCB(b2)
 	{
 		const uint32_t off = upload_[fi].Allocate(sizeof(LightCB), 256);
-		if (off == UINT32_MAX)
-			return;
-		std::memcpy(upload_[fi].mapped + off, &lightCB_, sizeof(LightCB));
-		cbLightAddr_ = upload_[fi].buffer->GetGPUVirtualAddress() + off;
+		if (off != UINT32_MAX) {
+			std::memcpy(upload_[fi].mapped + off, &lightCB_, sizeof(LightCB));
+			cbLightAddr_ = upload_[fi].buffer->GetGPUVirtualAddress() + off;
+		}
 	}
 
 	// -----------------------------
-	// ★ポストOFF：backbufferへ直接描く
+	// ポストOFF：backbufferへ直接描く
 	// -----------------------------
 	if (!ppEnabled_ || !ppSceneColor_) {
 		auto rtv = window_->GetCurrentRTV();
@@ -196,7 +195,6 @@ void Renderer::BeginFrame(const float clearColorRGBA[4]) {
 	// -----------------------------
 	// ポストON：offscreenへ描く
 	// -----------------------------
-	// PSR -> RT
 	if (ppSceneState_ != D3D12_RESOURCE_STATE_RENDER_TARGET) {
 		auto b = CD3DX12_RESOURCE_BARRIER::Transition(ppSceneColor_.Get(), ppSceneState_, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		list_->ResourceBarrier(1, &b);
@@ -207,9 +205,7 @@ void Renderer::BeginFrame(const float clearColorRGBA[4]) {
 	auto dsv = window_->DSV_CPU(0);
 	list_->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
 
-	// ★修正: 固定の黒色(const float clear[4]...)をやめ、引数の色を使う
 	list_->ClearRenderTargetView(rtv, clearColorRGBA, 0, nullptr);
-
 	list_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
 	list_->RSSetViewports(1, &viewport_);
@@ -221,19 +217,18 @@ void Renderer::EndFrame() {
 		return;
 	}
 
-	// RT -> PSR（サンプリング可能に）
+	// RT -> PSR
 	if (ppSceneState_ != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
 		auto b = CD3DX12_RESOURCE_BARRIER::Transition(ppSceneColor_.Get(), ppSceneState_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 		list_->ResourceBarrier(1, &b);
 		ppSceneState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	}
 
-	// バックバッファをPRESENT -> RENDER_TARGETに遷移
+	// BackBuffer
 	ID3D12Resource* backBuffer = window_->GetCurrentBackBufferResource();
 	auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 	list_->ResourceBarrier(1, &barrier);
 
-	// backbuffer に描く
 	auto rtv = window_->GetCurrentRTV();
 	list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
 
@@ -340,31 +335,210 @@ ComPtr<ID3DBlob> Renderer::CompileShaderFromFile(const wchar_t* filePath, const 
 
 bool Renderer::InitPipelines() {
 	{
+		// --------------------------------------------------------
+		// Vertex Shader (WorldInvTによる非均一スケール対応)
+		// --------------------------------------------------------
 		static const char* kVS3D = R"(
-cbuffer CBFrame : register(b0) { row_major float4x4 gView; row_major float4x4 gProj; row_major float4x4 gViewProj; float3 gCamPos; float pad0; };
-cbuffer CBObj : register(b1) { row_major float4x4 gWorld; float4 gColor; };
+cbuffer CBFrame : register(b0) { 
+    row_major float4x4 gView; 
+    row_major float4x4 gProj; 
+    row_major float4x4 gViewProj; 
+    float3 gCamPos; 
+    float pad0; 
+};
+cbuffer CBObj : register(b1) { 
+    row_major float4x4 gWorld; 
+    row_major float4x4 gWorldInvT; // 法線変換用（逆転置）
+    float4 gColor; 
+};
+
 struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
 struct VSOut { float4 svpos : SV_POSITION; float3 worldPos: TEXCOORD0; float3 normal : TEXCOORD1; float2 uv : TEXCOORD2; };
-VSOut main(VSIn v) { VSOut o; float4 wp = mul(float4(v.pos, 1), gWorld); o.worldPos = wp.xyz; float3 wn = mul(float4(v.nrm, 0), gWorld).xyz; o.normal = normalize(wn); float4 vp = mul(wp, gView); o.svpos = mul(vp, gProj); o.uv = v.uv; return o; }
+
+VSOut main(VSIn v) { 
+    VSOut o; 
+    float4 wp = mul(float4(v.pos, 1), gWorld); 
+    o.worldPos = wp.xyz; 
+    // 法線は Worldの逆転置行列 で変換することで、非均一スケール時も直交性を保つ
+    o.normal = normalize(mul(v.nrm, (float3x3)gWorldInvT)); 
+    float4 vp = mul(wp, gView); 
+    o.svpos = mul(vp, gProj); 
+    o.uv = v.uv; 
+    return o; 
+}
 )";
+
+		// --------------------------------------------------------
+		// Pixel Shader (パディング修正 & エリアライト対応)
+		// --------------------------------------------------------
 		static const char* kPS3D = R"(
-Texture2D gTex : register(t0); SamplerState gSmp : register(s0);
-cbuffer CBFrame : register(b0) { row_major float4x4 gView; row_major float4x4 gProj; row_major float4x4 gViewProj; float3 gCamPos; float pad0; };
-cbuffer CBObj : register(b1) { row_major float4x4 gWorld; float4 gColor; };
-cbuffer CBLight : register(b2) { float3 gAmbientColor; float padA0; float3 gSpotPos; float gSpotRange; float3 gSpotDir; float gSpotInnerCos; float3 gSpotColor; float gSpotOuterCos; float3 gSpotAtten; uint gSpotEnabled; float3 padB; };
-float AttenDist(float3 atten, float d) { return 1.0 / (atten.x + atten.y*d + atten.z*d*d); }
+Texture2D gTex : register(t0); 
+SamplerState gSmp : register(s0);
+
+cbuffer CBFrame : register(b0) { 
+    row_major float4x4 gView; 
+    row_major float4x4 gProj; 
+    row_major float4x4 gViewProj; 
+    float3 gCamPos; 
+    float pad0; 
+};
+cbuffer CBObj : register(b1) { 
+    row_major float4x4 gWorld; 
+    row_major float4x4 gWorldInvT;
+    float4 gColor; 
+};
+
+// ★重要: C++側の構造体定義と16byte境界パディングを完全に一致させる
+// これがズレると enabled フラグなどが正しく読めずライトが点灯しない
+
+struct DirLight { 
+    float3 dir; float pad0; 
+    float3 color; float pad1; 
+    uint enabled; float3 pad2; 
+};
+
+struct PointLight { 
+    float3 pos; float pad0; 
+    float3 color; float range; 
+    float3 atten; float pad1; // ★C++の_pad1に対応
+    uint enabled; float3 pad2; 
+};
+
+struct SpotLight { 
+    float3 pos; float pad0; 
+    float3 dir; float range; 
+    float3 color; float inner; 
+    float3 atten; float outer; 
+    uint enabled; float3 pad2; 
+};
+
+// ★エリアライト構造体 (Renderer.hと一致)
+struct AreaLight {
+    float3 pos; float pad0;
+    float3 color; float range;
+    float3 right; float halfWidth;
+    float3 up; float halfHeight;
+    float3 dir; float pad1;
+    float3 atten; float pad2;
+    uint enabled; float3 pad3;
+};
+
+#define MAX_DIR 1
+#define MAX_POINT 4
+#define MAX_SPOT 4
+#define MAX_AREA 4
+
+cbuffer CBLight : register(b2) { 
+    float3 gAmbientColor; float padA0;
+    DirLight gDirLights[MAX_DIR];
+    PointLight gPointLights[MAX_POINT];
+    SpotLight gSpotLights[MAX_SPOT];
+    AreaLight gAreaLights[MAX_AREA];
+};
+
+float GetAttenuation(float3 atten, float d) { 
+    return 1.0 / (atten.x + atten.y * d + atten.z * d * d); 
+}
+
+float3 BlinnPhong(float3 lightDir, float3 viewDir, float3 normal, float3 lightColor, float3 albedo) {
+    // 拡散反射 (Diffuse)
+    float NdotL = max(dot(normal, lightDir), 0.0);
+    float3 diffuse = albedo * lightColor * NdotL;
+    
+    // 鏡面反射 (Specular) - 古典的Phong
+    // reflect(入射, 法線) 関数を使用。入射ベクトルは光源から点へ向かう必要があるため -lightDir
+    float3 reflectDir = reflect(-lightDir, normal);
+    
+    // 視線ベクトル(V) と 反射ベクトル(R) の内積
+    float RdotV = max(dot(viewDir, reflectDir), 0.0);
+    
+    // 32.0 は光沢度 (Shininess)。反射ベクトル方式の場合、少し数値を下げないとハイライトが小さくなりすぎる場合があります
+    float3 specular = lightColor * pow(RdotV, 32.0) * 0.5;
+    
+    return diffuse + specular;
+}
+
+// ★エリアライト計算: Representative Point Method (近似計算)
+float3 CalcAreaLight(AreaLight L, float3 worldPos, float3 normal, float3 viewDir, float3 albedo) {
+    // 1. 面上の点からライト中心へのベクトル
+    float3 Lvec = L.pos - worldPos;
+    
+    // 2. ライト平面への投影
+    float distPlane = dot(Lvec, L.dir); 
+    float3 planePoint = worldPos + L.dir * distPlane; 
+    float3 dirFromCenter = planePoint - L.pos;
+
+    // 3. 矩形範囲内にクランプして「最も近い発光点」を求める
+    float distRight = dot(dirFromCenter, L.right);
+    float distUp = dot(dirFromCenter, L.up);
+    float clampedRight = clamp(distRight, -L.halfWidth, L.halfWidth);
+    float clampedUp = clamp(distUp, -L.halfHeight, L.halfHeight);
+    float3 closestPoint = L.pos + L.right * clampedRight + L.up * clampedUp;
+
+    // 4. その点からのポイントライトとして計算
+    float3 lightDirVec = closestPoint - worldPos;
+    float d = length(lightDirVec);
+    
+    if(d >= L.range) return float3(0,0,0);
+
+    float3 lDir = normalize(lightDirVec);
+    float att = GetAttenuation(L.atten, d);
+    
+    // 裏面からの光を抑制
+    float NdotL = max(dot(normal, lDir), 0.0);
+    
+    // エリアライト自体の裏側からの光も抑制すべきだが簡易実装のため省略
+    return BlinnPhong(lDir, viewDir, normal, L.color, albedo) * att;
+}
+
 float4 main(float4 svpos:SV_POSITION, float3 worldPos:TEXCOORD0, float3 normal:TEXCOORD1, float2 uv:TEXCOORD2) : SV_TARGET {
-    float4 tex = gTex.Sample(gSmp, uv); float3 albedo = tex.rgb * gColor.rgb; float3 N = normalize(normal); float3 V = normalize(gCamPos - worldPos);
-    float3 color = albedo * gAmbientColor;
-    if (gSpotEnabled != 0) {
-        float3 Lvec = gSpotPos - worldPos; float d = length(Lvec);
-        if (d < gSpotRange) {
-            float3 L = Lvec / max(d, 1e-5); float cosAng = dot(L, normalize(gSpotDir)); float ang = smoothstep(gSpotOuterCos, gSpotInnerCos, cosAng); float att = AttenDist(gSpotAtten, d);
-            float NdotL = saturate(dot(N, L)); float3 H = normalize(L + V); float spec = pow(saturate(dot(N, H)), 32.0); float3 diff = albedo * NdotL; float3 specCol = spec.xxx;
-            color += (diff + specCol * 0.25) * gSpotColor * att * ang;
+    float4 tex = gTex.Sample(gSmp, uv); 
+    float3 albedo = tex.rgb * gColor.rgb; 
+    float3 N = normalize(normal); 
+    float3 V = normalize(gCamPos - worldPos);
+    
+    float3 finalColor = albedo * gAmbientColor;
+
+    // Directional
+    for(int i=0; i<MAX_DIR; ++i) {
+        if(gDirLights[i].enabled) {
+            float3 L = normalize(-gDirLights[i].dir);
+            finalColor += BlinnPhong(L, V, N, gDirLights[i].color, albedo);
         }
     }
-    return float4(color, tex.a * gColor.a);
+    // Point
+    for(int i=0; i<MAX_POINT; ++i) {
+        if(gPointLights[i].enabled) {
+            float3 Lvec = gPointLights[i].pos - worldPos;
+            float d = length(Lvec);
+            if(d < gPointLights[i].range) {
+                float att = GetAttenuation(gPointLights[i].atten, d);
+                finalColor += BlinnPhong(normalize(Lvec), V, N, gPointLights[i].color, albedo) * att;
+            }
+        }
+    }
+    // Spot
+    for(int i=0; i<MAX_SPOT; ++i) {
+        if(gSpotLights[i].enabled) {
+            float3 Lvec = gSpotLights[i].pos - worldPos;
+            float d = length(Lvec);
+            if(d < gSpotLights[i].range) {
+                float3 L = normalize(Lvec);
+                float cosAng = dot(L, normalize(-gSpotLights[i].dir));
+                float spotFactor = smoothstep(gSpotLights[i].outer, gSpotLights[i].inner, cosAng);
+                float att = GetAttenuation(gSpotLights[i].atten, d);
+                finalColor += BlinnPhong(L, V, N, gSpotLights[i].color, albedo) * att * spotFactor;
+            }
+        }
+    }
+    // Area
+    for(int i=0; i<MAX_AREA; ++i) {
+        if(gAreaLights[i].enabled) {
+            finalColor += CalcAreaLight(gAreaLights[i], worldPos, N, V, albedo);
+        }
+    }
+
+    return float4(finalColor, tex.a * gColor.a);
 }
 )";
 		auto vs3d = CompileShader(kVS3D, "main", "vs_5_0");
@@ -624,7 +798,8 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 		}
 	}
 
-	Engine::ModelData md = Engine::Model::LoadObj(dir, file);
+	// LoadModelFile (glTF対応)
+	Engine::ModelData md = Engine::Model::LoadModelFile(dir, file);
 	if (md.vertices.empty())
 		return 0;
 
@@ -653,6 +828,9 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 	std::iota(indices.begin(), indices.end(), 0);
 
 	Mesh mesh{};
+
+	// RootNodeのLocalMatrixをメッシュの初期変形として保存
+	mesh.defaultTransform = md.rootNode.localMatrix;
 
 	{
 		const UINT vbBytes = (UINT)(sizeof(V3D) * verts.size());
@@ -735,6 +913,7 @@ void Renderer::DrawMesh(MeshHandle meshH, TextureHandle texH, const Transform& t
 #endif
 	struct alignas(256) CBObj {
 		Matrix4x4 world;
+		Matrix4x4 worldInvT; // 法線用
 		float color[4];
 	};
 #ifdef _MSC_VER
@@ -742,7 +921,17 @@ void Renderer::DrawMesh(MeshHandle meshH, TextureHandle texH, const Transform& t
 #endif
 
 	CBObj cb{};
-	cb.world = tr.ToMatrix();
+	// ワールド行列の計算
+	Matrix4x4 worldMat = Matrix4x4::Multiply(mesh.defaultTransform, tr.ToMatrix());
+	cb.world = worldMat;
+
+	// 非均一スケール対応のための法線用行列(逆転置)の計算
+	XMMATRIX xmWorld = M4ToXM(worldMat);
+	XMVECTOR det;
+	XMMATRIX xmInv = XMMatrixInverse(&det, xmWorld);
+	XMMATRIX xmInvT = XMMatrixTranspose(xmInv);
+	cb.worldInvT = XMToM4(xmInvT);
+
 	cb.color[0] = mulColor.x;
 	cb.color[1] = mulColor.y;
 	cb.color[2] = mulColor.z;
