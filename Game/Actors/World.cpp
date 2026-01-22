@@ -70,20 +70,90 @@ void World::Initialize(Renderer* renderer) {
 	}
 }
 
+// ★追加: 再帰的にファイルを検索するヘルパー関数
+std::string FindFileRecursive(const std::string& directory, const std::string& targetStem) {
+	namespace fs = std::filesystem;
+	if (!fs::exists(directory))
+		return "";
+
+	for (const auto& entry : fs::recursive_directory_iterator(directory)) {
+		if (!entry.is_regular_file())
+			continue;
+
+		std::string stem = entry.path().stem().string();
+		// 大文字小文字を区別せず比較したい場合はここを調整
+		if (stem == targetStem) {
+			std::string ext = entry.path().extension().string();
+			// 対応拡張子のみ
+			if (ext == ".obj" || ext == ".gltf" || ext == ".glb") {
+				return entry.path().string();
+			}
+		}
+	}
+	return "";
+}
+
 uint32_t World::GetMeshHandleFromFile(const std::string& filename) {
 	std::string key = filename;
+	// キャッシュ確認
 	if (meshCache_.find(key) != meshCache_.end())
 		return meshCache_[key];
-	std::string loadPath = "Resources/" + filename;
-	if (!std::filesystem::exists(loadPath)) {
-		std::filesystem::path p(filename);
-		std::string fallback = "Resources/" + p.filename().string();
-		if (std::filesystem::exists(fallback))
-			loadPath = fallback;
+
+	std::string loadPath = filename;
+	bool found = false;
+
+	auto CheckPath = [&](const std::string& p) -> bool {
+		if (std::filesystem::exists(p)) {
+			loadPath = p;
+			found = true;
+			return true;
+		}
+		return false;
+	};
+
+	// 1. パスそのままでチェック
+	if (CheckPath(filename)) {
 	}
+	// 2. Resources/ をつけてチェック
+	else if (CheckPath("Resources/" + filename)) {
+	}
+	// 3. 拡張子が足りない場合 (.obj, .gltf, .glb)
+	else {
+		std::string base = filename;
+		// もし "Resources/" がなければつけてみる
+		if (base.find("Resources") == std::string::npos)
+			base = "Resources/" + base;
+
+		if (CheckPath(base + ".obj")) {
+		} else if (CheckPath(base + ".gltf")) {
+		} else if (CheckPath(base + ".glb")) {
+		}
+	}
+
+	// ★修正: 4. それでも見つからない場合、Resourcesフォルダを全検索 (Animation/などを探す)
+	if (!found) {
+		std::filesystem::path p(filename);
+		std::string stem = p.stem().string(); // 拡張子なしのファイル名
+		std::string foundPath = FindFileRecursive("Resources", stem);
+		if (!foundPath.empty()) {
+			loadPath = foundPath;
+			found = true;
+		}
+	}
+
+	// 見つからなくても Renderer に投げる（アサートで止まるが、原因特定しやすいため）
+	// ただし、もしキューブのフォールバックを使いたい場合はここで分岐する
+	if (!found) {
+		// 見つからない旨をログに出す
+		// OutputDebugStringA(("Warning: Mesh file not found: " + filename + "\n").c_str());
+	}
+
 	uint32_t handle = renderer_->LoadObjMesh(loadPath);
+
+	// 読み込み失敗時はキューブを返す (cube自体は特別扱い)
 	if (handle == 0 && filename != "cube/cube.obj")
 		return cubeMesh_;
+
 	meshCache_[key] = handle;
 	return handle;
 }
@@ -137,9 +207,7 @@ void World::Draw(Renderer* renderer) {
 				cb.spotLights[spotCount].enabled = 1;
 				spotCount++;
 			}
-		}
-		// ★追加: AreaLightの処理
-		else if (type == Game::ObjectType::AreaLight) {
+		} else if (type == Game::ObjectType::AreaLight) {
 			if (areaCount < Renderer::kMaxAreaLights) {
 				Matrix4x4 rotMat = Matrix4x4::MakeRotateXYZMatrix(obj.transform.rotate);
 				Vector3 right = {1, 0, 0};
@@ -154,9 +222,9 @@ void World::Draw(Renderer* renderer) {
 				cb.areaLights[areaCount].range = obj.lightRange;
 				cb.areaLights[areaCount].atten = obj.lightAtten;
 				cb.areaLights[areaCount].right = right;
-				cb.areaLights[areaCount].halfWidth = obj.lightSize.x * 0.5f; // 幅の半分
+				cb.areaLights[areaCount].halfWidth = obj.lightSize.x * 0.5f;
 				cb.areaLights[areaCount].up = up;
-				cb.areaLights[areaCount].halfHeight = obj.lightSize.y * 0.5f; // 高さの半分
+				cb.areaLights[areaCount].halfHeight = obj.lightSize.y * 0.5f;
 				cb.areaLights[areaCount].direction = dir;
 				cb.areaLights[areaCount].enabled = 1;
 				areaCount++;
@@ -164,8 +232,15 @@ void World::Draw(Renderer* renderer) {
 		}
 	}
 	renderer->SetLightCB(cb);
+
+	// アニメーション時間経過
+	static float time = 0.0f;
+	time += 1.0f / 60.0f;
+
 	for (const auto& obj : objects_) {
 		if (obj.isVisible && obj.meshHandle != 0) {
+			// ★アニメーション更新
+			renderer->UpdateModelAnimation(obj.meshHandle, time, true, 0);
 			renderer->DrawMesh(obj.meshHandle, obj.textureHandle, obj.transform, obj.color);
 		}
 	}
@@ -178,7 +253,6 @@ void World::CreateObject(Game::ObjectType type, const Vector3& pos) {
 	obj.textureHandle = checkTex_;
 	obj.type = static_cast<uint32_t>(type);
 
-	// 初期値設定
 	if (type == Game::ObjectType::PointLight) {
 		obj.lightIntensity = 5.0f;
 		obj.lightRange = 20.0f;
@@ -191,7 +265,7 @@ void World::CreateObject(Game::ObjectType type, const Vector3& pos) {
 		obj.lightIntensity = 5.0f;
 		obj.lightRange = 20.0f;
 		obj.lightAtten = {1.0f, 0.05f, 0.001f};
-		obj.lightSize = {4.0f, 2.0f}; // デフォルトサイズ
+		obj.lightSize = {4.0f, 2.0f};
 	}
 
 	switch (type) {
@@ -226,7 +300,6 @@ void World::CreateObject(Game::ObjectType type, const Vector3& pos) {
 		obj.meshHandle = cubeMesh_;
 		obj.transform.scale = {0.3f, 0.3f, 0.5f};
 		break;
-	// ★追加
 	case Game::ObjectType::AreaLight:
 		obj.name = "AreaLight";
 		obj.meshHandle = cubeMesh_;
@@ -264,9 +337,11 @@ void World::CreateObjectFromFile(const std::string& objFileName, const Vector3& 
 	obj.transform.scale = {1, 1, 1};
 	obj.textureHandle = checkTex_;
 	obj.type = static_cast<uint32_t>(Game::ObjectType::Model);
+
 	obj.meshHandle = GetMeshHandleFromFile(objFileName);
 	std::filesystem::path p(objFileName);
 	obj.name = p.stem().string();
+
 	int count = 0;
 	std::string baseName = obj.name;
 	std::string newName = baseName;
@@ -319,7 +394,6 @@ void World::Save(const std::string& filename) {
 	std::ofstream ofs(filename);
 	if (!ofs)
 		return;
-	// Headerに LSizeX, LSizeY を追加
 	ofs << "Name,Type,Tx,Ty,Tz,Rx,Ry,Rz,Sx,Sy,Sz,Cr,Cg,Cb,Ca,TexName,LRange,LAx,LAy,LAz,LIn,LOut,LInt,LSx,LSy\n";
 	for (const auto& obj : objects_) {
 		ofs << obj.name << "," << obj.type << "," << obj.transform.translate.x << "," << obj.transform.translate.y << "," << obj.transform.translate.z << "," << obj.transform.rotate.x << ","
@@ -372,7 +446,6 @@ void World::Load(const std::string& filename) {
 			obj.lightOuterCos = std::stof(seglist[21]);
 			obj.lightIntensity = std::stof(seglist[22]);
 		}
-		// ★追加: サイズ読み込み
 		if (seglist.size() >= 25) {
 			obj.lightSize = {std::stof(seglist[23]), std::stof(seglist[24])};
 		}
@@ -397,16 +470,8 @@ void World::Load(const std::string& filename) {
 			obj.meshHandle = cubeMesh_;
 			break;
 		case Game::ObjectType::Model: {
-			std::string estimatedPath = seglist[0];
-			size_t under = estimatedPath.find_last_of('_');
-			if (under != std::string::npos && std::isdigit(estimatedPath[under + 1]))
-				estimatedPath = estimatedPath.substr(0, under);
-			if (std::filesystem::exists("Resources/" + estimatedPath + ".glb"))
-				obj.meshHandle = GetMeshHandleFromFile(estimatedPath + ".glb");
-			else if (std::filesystem::exists("Resources/" + estimatedPath + ".gltf"))
-				obj.meshHandle = GetMeshHandleFromFile(estimatedPath + ".gltf");
-			else
-				obj.meshHandle = GetMeshHandleFromFile(estimatedPath + ".obj");
+			// ★修正: オブジェクト名を使ってファイルを再帰的に探す
+			obj.meshHandle = GetMeshHandleFromFile(obj.name);
 			break;
 		}
 		default:

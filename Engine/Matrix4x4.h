@@ -59,7 +59,6 @@ public:
 		return mat;
 	}
 
-	// ★追加: 転置行列
 	static Matrix4x4 Transpose(const Matrix4x4& m) {
 		Matrix4x4 result{};
 		for (int i = 0; i < 4; ++i) {
@@ -70,6 +69,7 @@ public:
 		return result;
 	}
 
+	// 既存の関数名 (後方互換性のため残す)
 	static Matrix4x4 MakeScaleMatrix(const Vector3& s) {
 		XMMATRIX xm = XMMatrixScaling(s.x, s.y, s.z);
 		return FromXM(xm);
@@ -82,6 +82,17 @@ public:
 
 	static Matrix4x4 MakeRotateXYZMatrix(const Vector3& r) {
 		XMMATRIX xm = XMMatrixRotationRollPitchYaw(r.x, r.y, r.z);
+		return FromXM(xm);
+	}
+
+	// ★追加: Renderer.cppで使用している短縮名バージョン
+	static Matrix4x4 MakeScale(const Vector3& s) { return MakeScaleMatrix(s); }
+
+	static Matrix4x4 MakeTranslate(const Vector3& t) { return MakeTranslateMatrix(t); }
+
+	// ★追加: クォータニオン回転行列
+	static Matrix4x4 MakeRotateQuaternion(const Vector4& q) {
+		XMMATRIX xm = XMMatrixRotationQuaternion(XMVectorSet(q.x, q.y, q.z, q.w));
 		return FromXM(xm);
 	}
 

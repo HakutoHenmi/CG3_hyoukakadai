@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +14,9 @@
 #include "Matrix4x4.h"
 #include "Transform.h"
 #include "WindowDX.h"
+
+// Model.h のアニメーション定義を利用するためインクルード
+#include "Model.h"
 
 namespace Engine {
 
@@ -31,7 +35,6 @@ public:
 	};
 
 	// --- ライト構造体 ---
-
 	struct DirectionalLight {
 		Vector3 direction;
 		float _pad0;
@@ -65,18 +68,17 @@ public:
 		float _pad[3];
 	};
 
-	// ★追加: エリアライト構造体
 	struct AreaLight {
 		Vector3 position;
 		float _pad0;
 		Vector3 color;
 		float range = 10.0f;
 		Vector3 right;
-		float halfWidth = 1.0f; // 矩形の右方向ベクトル * 幅の半分
+		float halfWidth = 1.0f;
 		Vector3 up;
-		float halfHeight = 1.0f; // 矩形の上方向ベクトル * 高さの半分
+		float halfHeight = 1.0f;
 		Vector3 direction;
-		float _pad1; // 面の法線
+		float _pad1;
 		Vector3 atten{1.0f, 0.1f, 0.01f};
 		float _pad2;
 		uint32_t enabled = 0;
@@ -86,7 +88,6 @@ public:
 	static constexpr int kMaxDirLights = 1;
 	static constexpr int kMaxPointLights = 4;
 	static constexpr int kMaxSpotLights = 4;
-	// ★追加: エリアライト最大数
 	static constexpr int kMaxAreaLights = 4;
 
 #ifdef _MSC_VER
@@ -100,14 +101,12 @@ public:
 		DirectionalLight dirLights[kMaxDirLights];
 		PointLight pointLights[kMaxPointLights];
 		SpotLight spotLights[kMaxSpotLights];
-		// ★追加
 		AreaLight areaLights[kMaxAreaLights];
 	};
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
 
-	// PostProcessParams (省略無し)
 	struct PostProcessParams {
 		float time = 0.0f;
 		float noiseStrength = 0.06f;
@@ -118,13 +117,37 @@ public:
 		float san = 0.0f;
 	};
 
+	// 階層構造・アニメーション用内部構造体 (public)
+	struct SubMesh {
+		Microsoft::WRL::ComPtr<ID3D12Resource> vb;
+		Microsoft::WRL::ComPtr<ID3D12Resource> ib;
+		D3D12_VERTEX_BUFFER_VIEW vbView{};
+		D3D12_INDEX_BUFFER_VIEW ibView{};
+		uint32_t indexCount = 0;
+		int materialIndex = 0;
+	};
+
+	struct Node {
+		std::string name;        // ノード名 (アニメーション検索用)
+		Matrix4x4 localMatrix;   // 現在のローカル行列（アニメーションで更新される）
+		Matrix4x4 defaultMatrix; // 初期ポーズ（アニメーションがない時用）
+		std::vector<int> subMeshIndices;
+		std::vector<Node> children;
+	};
+
+	struct Mesh {
+		std::vector<SubMesh> subMeshes;
+		Node rootNode;
+		// ★追加: アニメーションデータ
+		std::vector<Engine::Animation> animations;
+	};
+
 public:
 	Renderer() = default;
 	~Renderer();
 	Renderer(const Renderer&) = delete;
 	Renderer& operator=(const Renderer&) = delete;
 
-public:
 	bool Initialize(WindowDX* window);
 	void Shutdown();
 	static Renderer* GetInstance() { return instance_; }
@@ -145,19 +168,14 @@ public:
 	TextureHandle LoadTexture2D(const std::string& filePath, bool sRGB = true);
 	MeshHandle LoadObjMesh(const std::string& objFilePath);
 
+	// ★追加: アニメーション更新関数
+	// time: 秒単位の経過時間
+	void UpdateModelAnimation(MeshHandle meshHandle, float time, bool loop = true, int animIndex = 0);
+
 	void DrawMesh(MeshHandle mesh, TextureHandle texture, const Transform& transform, const Vector4& mulColor);
 	void DrawSprite(TextureHandle texture, const SpriteDesc& sprite);
 
 private:
-	struct Mesh {
-		Microsoft::WRL::ComPtr<ID3D12Resource> vb;
-		Microsoft::WRL::ComPtr<ID3D12Resource> ib;
-		D3D12_VERTEX_BUFFER_VIEW vbView{};
-		D3D12_INDEX_BUFFER_VIEW ibView{};
-		uint32_t indexCount = 0;
-		Matrix4x4 defaultTransform = Matrix4x4::Identity();
-	};
-
 	struct Texture {
 		Microsoft::WRL::ComPtr<ID3D12Resource> res;
 		D3D12_CPU_DESCRIPTOR_HANDLE srvCpu{};
@@ -173,7 +191,6 @@ private:
 		uint32_t Allocate(uint32_t bytes, uint32_t alignment);
 	};
 
-private:
 	uint32_t AllocateSrvIndex();
 	Microsoft::WRL::ComPtr<ID3DBlob> CompileShader(const char* src, const char* entry, const char* target);
 	Microsoft::WRL::ComPtr<ID3DBlob> CompileShaderFromFile(const wchar_t* filePath, const char* entry, const char* target);
@@ -181,6 +198,11 @@ private:
 	bool InitPipelines();
 	bool InitPostProcess_();
 	void WaitGPU();
+
+	void DrawNodeRecursive(const Node& node, const Matrix4x4& parentMat, const Mesh& mesh, TextureHandle texH, const Vector4& mulColor);
+
+	// ★追加: 再帰アニメーション更新ヘルパー
+	void UpdateNodeRecursive(Node& node, const Engine::Animation& anim, float time);
 
 private:
 	static Renderer* instance_;

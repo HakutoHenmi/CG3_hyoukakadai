@@ -1,15 +1,12 @@
-// Model.cpp
 #include "Model.h"
-
-#include <cassert>
-#include <cstdint>
-#include <cstring>
-#include <vector>
-
 #include "d3dx12.h"
 #include <DirectXTex.h>
+#include <Windows.h> // OutputDebugString用
+#include <cassert>
+#include <filesystem>
+#include <string>
+#include <vector>
 
-// Assimp Includes
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
@@ -18,7 +15,6 @@ using Microsoft::WRL::ComPtr;
 
 namespace Engine {
 
-// 文字列 -> wstring
 static std::wstring ToWide(const std::string& s) {
 	if (s.empty())
 		return {};
@@ -28,19 +24,7 @@ static std::wstring ToWide(const std::string& s) {
 	return w;
 }
 
-static void SplitPath(const std::string& full, std::string& dir, std::string& file) {
-	size_t p = full.find_last_of("/\\");
-	if (p == std::string::npos) {
-		dir = ".";
-		file = full;
-	} else {
-		dir = full.substr(0, p);
-		file = full.substr(p + 1);
-	}
-}
-
-// --------------------- GPU ユーティリティ ---------------------
-// (省略: CreateBufferResource, CreateTextureResource, UploadTextureData は変更なしのためそのまま)
+// --------------------- GPU ユーティリティ (変更なし) ---------------------
 ComPtr<ID3D12Resource> Model::CreateBufferResource(ID3D12Device* device, size_t sizeInBytes) {
 	D3D12_HEAP_PROPERTIES heap{};
 	heap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -56,7 +40,6 @@ ComPtr<ID3D12Resource> Model::CreateBufferResource(ID3D12Device* device, size_t 
 	device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&res));
 	return res;
 }
-
 ComPtr<ID3D12Resource> Model::CreateTextureResource(ID3D12Device* device, const DirectX::TexMetadata& meta) {
 	D3D12_RESOURCE_DESC rd{};
 	rd.Width = UINT(meta.width);
@@ -73,13 +56,11 @@ ComPtr<ID3D12Resource> Model::CreateTextureResource(ID3D12Device* device, const 
 	device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex));
 	return tex;
 }
-
 ComPtr<ID3D12Resource> Model::UploadTextureData(ID3D12Resource* texture, const DirectX::ScratchImage& mipImages, ID3D12Device* device, ID3D12GraphicsCommandList* cmd) {
 	std::vector<D3D12_SUBRESOURCE_DATA> subs;
 	subs.reserve(mipImages.GetImageCount());
 	const DirectX::Image* images = mipImages.GetImages();
-	size_t imageCount = mipImages.GetImageCount();
-	for (size_t i = 0; i < imageCount; ++i) {
+	for (size_t i = 0; i < mipImages.GetImageCount(); ++i) {
 		const DirectX::Image& img = images[i];
 		D3D12_SUBRESOURCE_DATA sub{};
 		sub.pData = img.pixels;
@@ -102,170 +83,177 @@ ComPtr<ID3D12Resource> Model::UploadTextureData(ID3D12Resource* texture, const D
 
 // --------------------- Assimp ローダ ---------------------
 
-// ★追加: Nodeを再帰的に読む関数 (スライド9参照)
-Node ReadNode(aiNode* node) {
+static Node ReadNode(aiNode* node) {
 	Node result;
+	aiMatrix4x4 m = node->mTransformation;
+	m.Transpose();
+	result.localMatrix.m[0][0] = m.a1;
+	result.localMatrix.m[0][1] = m.a2;
+	result.localMatrix.m[0][2] = m.a3;
+	result.localMatrix.m[0][3] = m.a4;
+	result.localMatrix.m[1][0] = m.b1;
+	result.localMatrix.m[1][1] = m.b2;
+	result.localMatrix.m[1][2] = m.b3;
+	result.localMatrix.m[1][3] = m.b4;
+	result.localMatrix.m[2][0] = m.c1;
+	result.localMatrix.m[2][1] = m.c2;
+	result.localMatrix.m[2][2] = m.c3;
+	result.localMatrix.m[2][3] = m.c4;
+	result.localMatrix.m[3][0] = m.d1;
+	result.localMatrix.m[3][1] = m.d2;
+	result.localMatrix.m[3][2] = m.d3;
+	result.localMatrix.m[3][3] = m.d4;
 
-	// 1. 行列の取得と変換
-	aiMatrix4x4 aiLocalMatrix = node->mTransformation;
-	// Assimpの行列は行優先/列優先の解釈違いがあるため転置が必要
-	aiLocalMatrix.Transpose();
-
-	// float配列へのコピー
-	result.localMatrix.m[0][0] = aiLocalMatrix.a1;
-	result.localMatrix.m[0][1] = aiLocalMatrix.a2;
-	result.localMatrix.m[0][2] = aiLocalMatrix.a3;
-	result.localMatrix.m[0][3] = aiLocalMatrix.a4;
-	result.localMatrix.m[1][0] = aiLocalMatrix.b1;
-	result.localMatrix.m[1][1] = aiLocalMatrix.b2;
-	result.localMatrix.m[1][2] = aiLocalMatrix.b3;
-	result.localMatrix.m[1][3] = aiLocalMatrix.b4;
-	result.localMatrix.m[2][0] = aiLocalMatrix.c1;
-	result.localMatrix.m[2][1] = aiLocalMatrix.c2;
-	result.localMatrix.m[2][2] = aiLocalMatrix.c3;
-	result.localMatrix.m[2][3] = aiLocalMatrix.c4;
-	result.localMatrix.m[3][0] = aiLocalMatrix.d1;
-	result.localMatrix.m[3][1] = aiLocalMatrix.d2;
-	result.localMatrix.m[3][2] = aiLocalMatrix.d3;
-	result.localMatrix.m[3][3] = aiLocalMatrix.d4;
-
-	// 2. 名前の取得
 	result.name = node->mName.C_Str();
 
-	// 3. 子ノードの取得（再帰）
+	result.meshIndices.resize(node->mNumMeshes);
+	for (unsigned int i = 0; i < node->mNumMeshes; ++i) {
+		result.meshIndices[i] = node->mMeshes[i];
+	}
+
 	result.children.resize(node->mNumChildren);
 	for (unsigned int i = 0; i < node->mNumChildren; ++i) {
 		result.children[i] = ReadNode(node->mChildren[i]);
 	}
-
 	return result;
 }
 
-// ★変更: LoadObj -> LoadModelFile
 ModelData Model::LoadModelFile(const std::string& dir, const std::string& file) {
 	ModelData modelData{};
-
 	Assimp::Importer importer;
 	std::string filePath = dir + "/" + file;
 
-	// glTFもOBJも読み込める
-	const aiScene* scene = importer.ReadFile(filePath.c_str(), aiProcess_FlipWindingOrder | aiProcess_FlipUVs | aiProcess_Triangulate);
+	// ファイル存在チェック
+	if (!std::filesystem::exists(filePath)) {
+		std::string msg = "Error: File not found: " + filePath + "\n";
+		OutputDebugStringA(msg.c_str());
+		assert(false && "File not found");
+		return modelData;
+	}
+
+	// フラグ追加: 法線がない場合に自動生成する (aiProcess_GenNormals)
+	const aiScene* scene = importer.ReadFile(
+	    filePath.c_str(),
+	    aiProcess_FlipWindingOrder | aiProcess_FlipUVs | aiProcess_Triangulate | aiProcess_GenNormals // ★追加: 法線がない場合に計算する
+	);
 
 	if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode) {
+		// エラー内容を出力ウィンドウに表示
+		std::string err = importer.GetErrorString();
+		OutputDebugStringA("Assimp Error: ");
+		OutputDebugStringA(err.c_str());
+		OutputDebugStringA("\n");
 		assert(false && "Assimp ReadFile failed");
 		return modelData;
 	}
 
-	// -------------------------------------------------
-	// メッシュの解析 (既存ロジック: 全メッシュを1つにまとめる)
-	// -------------------------------------------------
+	// 1. Mesh
 	for (unsigned int i = 0; i < scene->mNumMeshes; ++i) {
 		aiMesh* mesh = scene->mMeshes[i];
-		for (unsigned int faceIndex = 0; faceIndex < mesh->mNumFaces; ++faceIndex) {
-			aiFace& face = mesh->mFaces[faceIndex];
-			assert(face.mNumIndices == 3);
+		MeshData meshData;
+		meshData.materialIndex = mesh->mMaterialIndex;
 
-			for (unsigned int element = 0; element < face.mNumIndices; ++element) {
-				uint32_t vertexIndex = face.mIndices[element];
+		for (unsigned int v = 0; v < mesh->mNumVertices; ++v) {
+			aiVector3D& pos = mesh->mVertices[v];
 
-				aiVector3D& position = mesh->mVertices[vertexIndex];
-				aiVector3D& normal = mesh->mNormals[vertexIndex];
-				aiVector3D texcoord = {0, 0, 0};
-				if (mesh->HasTextureCoords(0)) {
-					texcoord = mesh->mTextureCoords[0][vertexIndex];
-				}
+			// ★修正: 安全な法線取得（GenNormalsでも生成できなかった場合の保険）
+			aiVector3D nrm = {0, 1, 0};
+			if (mesh->HasNormals()) {
+				nrm = mesh->mNormals[v];
+			}
 
-				VertexData vertex{};
-				vertex.position = {position.x, position.y, position.z, 1.0f};
-				vertex.normal = {normal.x, normal.y, normal.z};
-				vertex.texcoord = {texcoord.x, texcoord.y};
+			// ★修正: 安全なUV取得
+			aiVector3D uv = {0, 0, 0};
+			if (mesh->HasTextureCoords(0)) {
+				uv = mesh->mTextureCoords[0][v];
+			}
 
-				// 左手系への変換 (OBJ/glTF共通の簡易対応)
-				vertex.position.x *= -1.0f;
-				vertex.normal.x *= -1.0f;
+			VertexData vertex{};
+			vertex.position = {pos.x, pos.y, pos.z, 1.0f};
+			vertex.normal = {nrm.x, nrm.y, nrm.z};
+			vertex.texcoord = {uv.x, uv.y};
 
-				modelData.vertices.push_back(vertex);
+			// ★修正: 安全な頂点カラー取得
+			if (mesh->HasVertexColors(0)) {
+				vertex.color = {mesh->mColors[0][v].r, mesh->mColors[0][v].g, mesh->mColors[0][v].b, mesh->mColors[0][v].a};
+			} else {
+				vertex.color = {1.0f, 1.0f, 1.0f, 1.0f};
+			}
+
+			// 座標系の補正 (右手->左手)
+			vertex.position.x *= -1.0f;
+			vertex.normal.x *= -1.0f;
+
+			meshData.vertices.push_back(vertex);
+		}
+
+		for (unsigned int f = 0; f < mesh->mNumFaces; ++f) {
+			aiFace& face = mesh->mFaces[f];
+			for (unsigned int j = 0; j < face.mNumIndices; ++j) {
+				meshData.indices.push_back(face.mIndices[j]);
 			}
 		}
+		modelData.meshes.push_back(meshData);
 	}
 
-	// マテリアル解析 (既存ロジック)
+	// 2. Material
 	if (scene->HasMaterials()) {
 		for (unsigned int i = 0; i < scene->mNumMaterials; ++i) {
-			aiMaterial* material = scene->mMaterials[i];
-			if (material->GetTextureCount(aiTextureType_DIFFUSE) > 0) {
+			aiMaterial* mat = scene->mMaterials[i];
+			MaterialData mData;
+			if (mat->GetTextureCount(aiTextureType_DIFFUSE) > 0) {
 				aiString str;
-				material->GetTexture(aiTextureType_DIFFUSE, 0, &str);
-				modelData.material.textureFilePath = dir + "/" + str.C_Str();
-				break;
+				mat->GetTexture(aiTextureType_DIFFUSE, 0, &str);
+				mData.textureFilePath = dir + "/" + str.C_Str();
 			}
+			modelData.materials.push_back(mData);
 		}
 	}
 
-	// ★追加: RootNodeの解析 (スライド9)
+	// 3. Animation
+	if (scene->HasAnimations()) {
+		for (unsigned int i = 0; i < scene->mNumAnimations; ++i) {
+			aiAnimation* aiAnim = scene->mAnimations[i];
+			Animation anim;
+			anim.name = aiAnim->mName.C_Str();
+			anim.duration = (float)aiAnim->mDuration;
+			anim.ticksPerSecond = (float)aiAnim->mTicksPerSecond;
+			if (anim.ticksPerSecond == 0.0f)
+				anim.ticksPerSecond = 25.0f;
+
+			for (unsigned int c = 0; c < aiAnim->mNumChannels; ++c) {
+				aiNodeAnim* ch = aiAnim->mChannels[c];
+				std::string nodeName = ch->mNodeName.C_Str();
+				NodeAnimation na;
+
+				for (unsigned int k = 0; k < ch->mNumPositionKeys; ++k) {
+					aiVectorKey& key = ch->mPositionKeys[k];
+					// 位置も座標系補正が必要(x反転)
+					na.translations.push_back({
+					    (float)key.mTime, {(float)key.mValue.x * -1.0f, (float)key.mValue.y, (float)key.mValue.z}
+                    });
+				}
+				for (unsigned int k = 0; k < ch->mNumRotationKeys; ++k) {
+					aiQuatKey& key = ch->mRotationKeys[k];
+					// クォータニオン補正: 簡易的に X, Y要素を反転
+					na.rotations.push_back({
+					    (float)key.mTime, {(float)key.mValue.x, (float)-key.mValue.y, (float)-key.mValue.z, (float)key.mValue.w}
+                    });
+				}
+				for (unsigned int k = 0; k < ch->mNumScalingKeys; ++k) {
+					aiVectorKey& key = ch->mScalingKeys[k];
+					na.scales.push_back({
+					    (float)key.mTime, {(float)key.mValue.x, (float)key.mValue.y, (float)key.mValue.z}
+                    });
+				}
+				anim.nodeAnimations[nodeName] = na;
+			}
+			modelData.animations.push_back(anim);
+		}
+	}
+
 	modelData.rootNode = ReadNode(scene->mRootNode);
-
 	return modelData;
-}
-
-// --------------------- Model 本体 ---------------------
-bool Model::Load(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, const std::string& objPath) {
-	std::string dir, file;
-	SplitPath(objPath, dir, file);
-
-	// ★変更: LoadModelFile呼び出し
-	data_ = LoadModelFile(dir, file);
-
-	if (data_.vertices.empty())
-		return false;
-
-	vb_ = CreateBufferResource(device, sizeof(VertexData) * data_.vertices.size());
-	vbv_.BufferLocation = vb_->GetGPUVirtualAddress();
-	vbv_.SizeInBytes = UINT(sizeof(VertexData) * data_.vertices.size());
-	vbv_.StrideInBytes = sizeof(VertexData);
-
-	{
-		VertexData* map = nullptr;
-		vb_->Map(0, nullptr, reinterpret_cast<void**>(&map));
-		std::memcpy(map, data_.vertices.data(), sizeof(VertexData) * data_.vertices.size());
-		vb_->Unmap(0, nullptr);
-	}
-
-	hasTexture_ = false;
-	if (!data_.material.textureFilePath.empty()) {
-		DirectX::ScratchImage mip;
-		auto w = ToWide(data_.material.textureFilePath);
-		HRESULT hr = DirectX::LoadFromWICFile(w.c_str(), DirectX::WIC_FLAGS_FORCE_SRGB, nullptr, mip);
-		if (SUCCEEDED(hr)) {
-			tex_ = CreateTextureResource(device, mip.GetMetadata());
-			upload_ = UploadTextureData(tex_.Get(), mip, device, cmd);
-			srvDesc_.Format = mip.GetMetadata().format;
-			srvDesc_.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			srvDesc_.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-			srvDesc_.Texture2D.MipLevels = UINT(mip.GetMetadata().mipLevels);
-			hasTexture_ = true;
-		}
-	}
-	return true;
-}
-
-void Model::CreateSrv(ID3D12Device* device, ID3D12DescriptorHeap* srvHeap, UINT descriptorSize, UINT heapIndex) {
-	if (!hasTexture_)
-		return;
-	D3D12_CPU_DESCRIPTOR_HANDLE cpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
-	cpu.ptr += SIZE_T(descriptorSize) * heapIndex;
-	srvGpu_ = srvHeap->GetGPUDescriptorHandleForHeapStart();
-	srvGpu_.ptr += UINT64(descriptorSize) * heapIndex;
-	device->CreateShaderResourceView(tex_.Get(), &srvDesc_, cpu);
-}
-
-void Model::Draw(ID3D12GraphicsCommandList* cmd, UINT rootSrvParamIndex) {
-	cmd->IASetVertexBuffers(0, 1, &vbv_);
-	cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	if (hasTexture_) {
-		cmd->SetGraphicsRootDescriptorTable(rootSrvParamIndex, srvGpu_);
-	}
-	cmd->DrawInstanced((UINT)data_.vertices.size(), 1, 0, 0);
 }
 
 } // namespace Engine
