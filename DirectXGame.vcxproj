@@ -203,7 +203,6 @@ exit /b 0
     <ClCompile Include="Game\Actors\Collision.cpp" />
     <ClCompile Include="Game\Actors\PlayerBall.cpp" />
     <ClCompile Include="Game\Actors\World.cpp" />
-    <ClCompile Include="Game\Lighting\HorrorLighting.cpp" />
     <ClCompile Include="Game\Scenes\GameOverScene.cpp" />
     <ClCompile Include="Game\Scenes\ResultScene.cpp" />
     <ClCompile Include="Game\Scenes\GameScene.cpp" />
@@ -350,7 +349,6 @@ exit /b 0
     <ClInclude Include="Game\Actors\Collision.h" />
     <ClInclude Include="Game\Actors\PlayerBall.h" />
     <ClInclude Include="Game\Actors\World.h" />
-    <ClInclude Include="Game\Lighting\HorrorLighting.h" />
     <ClInclude Include="Game\ObjectTypes.h" />
     <ClInclude Include="Game\Scenes\GameOverScene.h" />
     <ClInclude Include="Game\Scenes\GameScene.h" />

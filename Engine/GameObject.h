@@ -15,12 +15,18 @@ struct GameObject {
 	uint32_t type = 0;
 	bool isVisible = true;
 
-	// ★追加: 色 (RGBA)
 	Vector4 color = {1.0f, 1.0f, 1.0f, 1.0f};
-
-	// ★追加: テクスチャファイル名 (保存・復元用)
-	// 空文字の場合はデフォルトテクスチャを使用
 	std::string textureName = "";
+
+	// ライト共通パラメータ
+	float lightIntensity = 2.0f;
+	float lightRange = 20.0f;
+	Vector3 lightAtten = {1.0f, 0.05f, 0.001f};
+	float lightInnerCos = 0.98f;
+	float lightOuterCos = 0.90f;
+
+	// ★追加: エリアライト用サイズ (x=幅, y=高さ)
+	Vector2 lightSize = {2.0f, 2.0f};
 };
 
 } // namespace Engine

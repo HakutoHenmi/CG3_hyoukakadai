@@ -30,32 +30,84 @@ public:
 		Vector4 color{1, 1, 1, 1};
 	};
 
+	// --- ライト構造体 ---
+
+	struct DirectionalLight {
+		Vector3 direction;
+		float _pad0;
+		Vector3 color;
+		float _pad1;
+		uint32_t enabled = 0;
+		float _pad2[3];
+	};
+
+	struct PointLight {
+		Vector3 position;
+		float _pad0;
+		Vector3 color;
+		float range = 10.0f;
+		Vector3 atten{1.0f, 0.1f, 0.01f};
+		float _pad1;
+		uint32_t enabled = 0;
+		float _pad2[3];
+	};
+
 	struct SpotLight {
 		Vector3 position;
-		float range = 20.0f;
+		float _pad0;
 		Vector3 direction;
-		float innerCos = 0.98f;
+		float range = 20.0f;
 		Vector3 color;
-		float outerCos = 0.94f;
-		Vector3 atten;
+		float innerCos = 0.98f;
+		Vector3 atten{1.0f, 0.1f, 0.01f};
+		float outerCos = 0.90f;
 		uint32_t enabled = 0;
-		float _pad[3] = {0, 0, 0};
+		float _pad[3];
 	};
+
+	// ★追加: エリアライト構造体
+	struct AreaLight {
+		Vector3 position;
+		float _pad0;
+		Vector3 color;
+		float range = 10.0f;
+		Vector3 right;
+		float halfWidth = 1.0f; // 矩形の右方向ベクトル * 幅の半分
+		Vector3 up;
+		float halfHeight = 1.0f; // 矩形の上方向ベクトル * 高さの半分
+		Vector3 direction;
+		float _pad1; // 面の法線
+		Vector3 atten{1.0f, 0.1f, 0.01f};
+		float _pad2;
+		uint32_t enabled = 0;
+		float _pad3[3];
+	};
+
+	static constexpr int kMaxDirLights = 1;
+	static constexpr int kMaxPointLights = 4;
+	static constexpr int kMaxSpotLights = 4;
+	// ★追加: エリアライト最大数
+	static constexpr int kMaxAreaLights = 4;
 
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)
 #endif
 	struct alignas(256) LightCB {
-		Vector3 ambientColor;
+		Vector3 ambientColor{0.1f, 0.1f, 0.1f};
 		float _pad0 = 0.0f;
-		SpotLight spot;
-		float _pad1[16] = {};
+
+		DirectionalLight dirLights[kMaxDirLights];
+		PointLight pointLights[kMaxPointLights];
+		SpotLight spotLights[kMaxSpotLights];
+		// ★追加
+		AreaLight areaLights[kMaxAreaLights];
 	};
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
 
+	// PostProcessParams (省略無し)
 	struct PostProcessParams {
 		float time = 0.0f;
 		float noiseStrength = 0.06f;
@@ -69,15 +121,12 @@ public:
 public:
 	Renderer() = default;
 	~Renderer();
-
 	Renderer(const Renderer&) = delete;
 	Renderer& operator=(const Renderer&) = delete;
 
 public:
 	bool Initialize(WindowDX* window);
 	void Shutdown();
-
-	// ★追加: シングルトンアクセス
 	static Renderer* GetInstance() { return instance_; }
 
 	void BeginFrame(const float clearColorRGBA[4]);
@@ -85,11 +134,8 @@ public:
 
 	void SetPostProcessEnabled(bool on) { ppEnabled_ = on; }
 	bool GetPostProcessEnabled() const { return ppEnabled_; }
-
 	void SetPostProcessParams(const PostProcessParams& p) { ppParams_ = p; }
 	const PostProcessParams& GetPostProcessParams() const { return ppParams_; }
-
-	// ImGui表示用
 	D3D12_GPU_DESCRIPTOR_HANDLE GetPostProcessSRV() const { return ppSrvGpu_; }
 
 	void SetCamera(const Camera& camera);
@@ -109,6 +155,7 @@ private:
 		D3D12_VERTEX_BUFFER_VIEW vbView{};
 		D3D12_INDEX_BUFFER_VIEW ibView{};
 		uint32_t indexCount = 0;
+		Matrix4x4 defaultTransform = Matrix4x4::Identity();
 	};
 
 	struct Texture {
@@ -122,7 +169,6 @@ private:
 		uint8_t* mapped = nullptr;
 		uint32_t sizeBytes = 0;
 		uint32_t offset = 0;
-
 		void Reset() { offset = 0; }
 		uint32_t Allocate(uint32_t bytes, uint32_t alignment);
 	};
@@ -134,22 +180,16 @@ private:
 
 	bool InitPipelines();
 	bool InitPostProcess_();
-
 	void WaitGPU();
 
 private:
-	// ★追加: 自身のインスタンス保持用
 	static Renderer* instance_;
-
 	WindowDX* window_ = nullptr;
-
 	ID3D12Device* dev_ = nullptr;
 	ID3D12GraphicsCommandList* list_ = nullptr;
 	ID3D12CommandQueue* queue_ = nullptr;
-
 	ID3D12DescriptorHeap* srvHeap_ = nullptr;
 	uint32_t srvInc_ = 0;
-
 	uint32_t srvCursor_ = 10;
 
 	static constexpr uint32_t kFrameCount = 2;
@@ -191,13 +231,11 @@ private:
 #endif
 
 	LightCB lightCB_{};
-
 	D3D12_GPU_VIRTUAL_ADDRESS cbFrameAddr_ = 0;
 	D3D12_GPU_VIRTUAL_ADDRESS cbLightAddr_ = 0;
 
 	std::vector<Mesh> meshes_;
 	std::vector<Texture> textures_;
-
 	std::unordered_map<std::string, TextureHandle> textureCache_;
 	std::unordered_map<std::string, MeshHandle> meshCache_;
 };

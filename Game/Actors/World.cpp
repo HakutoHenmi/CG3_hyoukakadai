@@ -1,7 +1,7 @@
 #include "World.h"
 #include <algorithm>
 #include <cctype>
-#include <filesystem> // パス操作用
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -11,68 +11,49 @@
 
 namespace Game {
 
-// AABB計算ヘルパー
-static void GetObjectAABB(const Engine::GameObject& obj, Engine::Vector3& min, Engine::Vector3& max) {
-	Engine::Vector3 s = obj.transform.scale;
-	Engine::Vector3 t = obj.transform.translate;
+using namespace Engine;
+
+// AABB, IntersectRayAABB は省略 (変更なし)
+static void GetObjectAABB(const GameObject& obj, Vector3& min, Vector3& max) {
+	Vector3 s = obj.transform.scale;
+	Vector3 t = obj.transform.translate;
 	float ex = std::abs(s.x);
 	float ey = std::abs(s.y);
 	float ez = std::abs(s.z);
 	min = {t.x - ex, t.y - ey, t.z - ez};
 	max = {t.x + ex, t.y + ey, t.z + ez};
 }
-
-// レイとAABBの交差判定
-static bool IntersectRayAABB(const Engine::Vector3& origin, const Engine::Vector3& dir, const Engine::Vector3& min, const Engine::Vector3& max, float& t) {
+static bool IntersectRayAABB(const Vector3& origin, const Vector3& dir, const Vector3& min, const Vector3& max, float& t) {
 	float tmin = 0.0f;
 	float tmax = std::numeric_limits<float>::infinity();
-
-	if (std::abs(dir.x) < 1e-6) {
-		if (origin.x < min.x || origin.x > max.x)
-			return false;
-	} else {
-		float invD = 1.0f / dir.x;
-		float t1 = (min.x - origin.x) * invD;
-		float t2 = (max.x - origin.x) * invD;
-		tmin = (std::max)(tmin, (std::min)(t1, t2));
-		tmax = (std::min)(tmax, (std::max)(t1, t2));
-	}
-
-	if (std::abs(dir.y) < 1e-6) {
-		if (origin.y < min.y || origin.y > max.y)
-			return false;
-	} else {
-		float invD = 1.0f / dir.y;
-		float t1 = (min.y - origin.y) * invD;
-		float t2 = (max.y - origin.y) * invD;
-		tmin = (std::max)(tmin, (std::min)(t1, t2));
-		tmax = (std::min)(tmax, (std::max)(t1, t2));
-	}
-
-	if (std::abs(dir.z) < 1e-6) {
-		if (origin.z < min.z || origin.z > max.z)
-			return false;
-	} else {
-		float invD = 1.0f / dir.z;
-		float t1 = (min.z - origin.z) * invD;
-		float t2 = (max.z - origin.z) * invD;
-		tmin = (std::max)(tmin, (std::min)(t1, t2));
-		tmax = (std::min)(tmax, (std::max)(t1, t2));
-	}
-
+	auto CheckAxis = [&](float o, float d, float minVal, float maxVal) -> bool {
+		if (std::abs(d) < 1e-6)
+			return (o >= minVal && o <= maxVal);
+		float invD = 1.0f / d;
+		float t1 = (minVal - o) * invD;
+		float t2 = (maxVal - o) * invD;
+		if (t1 > t2)
+			std::swap(t1, t2);
+		tmin = (std::max)(tmin, t1);
+		tmax = (std::min)(tmax, t2);
+		return true;
+	};
+	if (!CheckAxis(origin.x, dir.x, min.x, max.x))
+		return false;
+	if (!CheckAxis(origin.y, dir.y, min.y, max.y))
+		return false;
+	if (!CheckAxis(origin.z, dir.z, min.z, max.z))
+		return false;
 	if (tmax < tmin)
 		return false;
 	t = tmin;
 	return true;
 }
 
-void World::Initialize(Engine::Renderer* renderer) {
+void World::Initialize(Renderer* renderer) {
 	renderer_ = renderer;
 	objects_.reserve(4096);
-
 	checkTex_ = renderer->LoadTexture2D("Resources/uvChecker.png");
-
-	// 基本メッシュロード
 	cubeMesh_ = GetMeshHandleFromFile("cube/cube.obj");
 	ballMesh_ = GetMeshHandleFromFile("Slope/Slope.obj");
 	longFloorMesh_ = GetMeshHandleFromFile("LongFloor/LongFloor.obj");
@@ -84,49 +65,134 @@ void World::Initialize(Engine::Renderer* renderer) {
 		CreateObject(Game::ObjectType::Cube, {0, -2, 0});
 		objects_.back().name = "Floor";
 		objects_.back().transform.scale = {10, 0.1f, 10};
+		CreateObject(Game::ObjectType::DirectionalLight, {0, 10, 0});
+		objects_.back().transform.rotate = {3.14f / 4.0f, 0, 0};
 	}
 }
 
 uint32_t World::GetMeshHandleFromFile(const std::string& filename) {
 	std::string key = filename;
-	if (meshCache_.find(key) != meshCache_.end()) {
+	if (meshCache_.find(key) != meshCache_.end())
 		return meshCache_[key];
-	}
-
 	std::string loadPath = "Resources/" + filename;
 	if (!std::filesystem::exists(loadPath)) {
 		std::filesystem::path p(filename);
 		std::string fallback = "Resources/" + p.filename().string();
-		if (std::filesystem::exists(fallback)) {
+		if (std::filesystem::exists(fallback))
 			loadPath = fallback;
-		}
 	}
-
 	uint32_t handle = renderer_->LoadObjMesh(loadPath);
-	if (handle == 0 && filename != "cube/cube.obj") {
+	if (handle == 0 && filename != "cube/cube.obj")
 		return cubeMesh_;
-	}
-
 	meshCache_[key] = handle;
 	return handle;
 }
 
-void World::Draw(Engine::Renderer* renderer) {
+void World::Draw(Renderer* renderer) {
+	Renderer::LightCB cb{};
+	cb.ambientColor = {0.1f, 0.1f, 0.1f};
+	int dirCount = 0;
+	int pointCount = 0;
+	int spotCount = 0;
+	int areaCount = 0;
+
+	for (const auto& obj : objects_) {
+		if (!obj.isVisible)
+			continue;
+		Game::ObjectType type = (Game::ObjectType)obj.type;
+		Vector3 color = {obj.color.x, obj.color.y, obj.color.z};
+		color *= obj.lightIntensity;
+
+		if (type == Game::ObjectType::DirectionalLight) {
+			if (dirCount < Renderer::kMaxDirLights) {
+				Matrix4x4 rotMat = Matrix4x4::MakeRotateXYZMatrix(obj.transform.rotate);
+				Vector3 dir = {0, 0, 1};
+				dir = TransformNormal(dir, rotMat);
+				cb.dirLights[dirCount].direction = dir;
+				cb.dirLights[dirCount].color = color;
+				cb.dirLights[dirCount].enabled = 1;
+				dirCount++;
+			}
+		} else if (type == Game::ObjectType::PointLight) {
+			if (pointCount < Renderer::kMaxPointLights) {
+				cb.pointLights[pointCount].position = obj.transform.translate;
+				cb.pointLights[pointCount].color = color;
+				cb.pointLights[pointCount].range = obj.lightRange;
+				cb.pointLights[pointCount].atten = obj.lightAtten;
+				cb.pointLights[pointCount].enabled = 1;
+				pointCount++;
+			}
+		} else if (type == Game::ObjectType::SpotLight) {
+			if (spotCount < Renderer::kMaxSpotLights) {
+				Matrix4x4 rotMat = Matrix4x4::MakeRotateXYZMatrix(obj.transform.rotate);
+				Vector3 dir = {0, 0, 1};
+				dir = TransformNormal(dir, rotMat);
+				cb.spotLights[spotCount].position = obj.transform.translate;
+				cb.spotLights[spotCount].direction = dir;
+				cb.spotLights[spotCount].color = color;
+				cb.spotLights[spotCount].range = obj.lightRange;
+				cb.spotLights[spotCount].atten = obj.lightAtten;
+				cb.spotLights[spotCount].innerCos = obj.lightInnerCos;
+				cb.spotLights[spotCount].outerCos = obj.lightOuterCos;
+				cb.spotLights[spotCount].enabled = 1;
+				spotCount++;
+			}
+		}
+		// ★追加: AreaLightの処理
+		else if (type == Game::ObjectType::AreaLight) {
+			if (areaCount < Renderer::kMaxAreaLights) {
+				Matrix4x4 rotMat = Matrix4x4::MakeRotateXYZMatrix(obj.transform.rotate);
+				Vector3 right = {1, 0, 0};
+				right = TransformNormal(right, rotMat);
+				Vector3 up = {0, 1, 0};
+				up = TransformNormal(up, rotMat);
+				Vector3 dir = {0, 0, 1};
+				dir = TransformNormal(dir, rotMat);
+
+				cb.areaLights[areaCount].position = obj.transform.translate;
+				cb.areaLights[areaCount].color = color;
+				cb.areaLights[areaCount].range = obj.lightRange;
+				cb.areaLights[areaCount].atten = obj.lightAtten;
+				cb.areaLights[areaCount].right = right;
+				cb.areaLights[areaCount].halfWidth = obj.lightSize.x * 0.5f; // 幅の半分
+				cb.areaLights[areaCount].up = up;
+				cb.areaLights[areaCount].halfHeight = obj.lightSize.y * 0.5f; // 高さの半分
+				cb.areaLights[areaCount].direction = dir;
+				cb.areaLights[areaCount].enabled = 1;
+				areaCount++;
+			}
+		}
+	}
+	renderer->SetLightCB(cb);
 	for (const auto& obj : objects_) {
 		if (obj.isVisible && obj.meshHandle != 0) {
-			// ★修正: obj.color を使用して描画
 			renderer->DrawMesh(obj.meshHandle, obj.textureHandle, obj.transform, obj.color);
 		}
 	}
 }
 
-void World::CreateObject(Game::ObjectType type, const Engine::Vector3& pos) {
-	Engine::GameObject obj;
+void World::CreateObject(Game::ObjectType type, const Vector3& pos) {
+	GameObject obj;
 	obj.transform.translate = pos;
 	obj.transform.scale = {1, 1, 1};
 	obj.textureHandle = checkTex_;
 	obj.type = static_cast<uint32_t>(type);
-	// 色とテクスチャ名の初期値はGameObjectのデフォルト(白, 空文字)
+
+	// 初期値設定
+	if (type == Game::ObjectType::PointLight) {
+		obj.lightIntensity = 5.0f;
+		obj.lightRange = 20.0f;
+		obj.lightAtten = {1.0f, 0.05f, 0.001f};
+	} else if (type == Game::ObjectType::SpotLight) {
+		obj.lightIntensity = 5.0f;
+		obj.lightRange = 30.0f;
+		obj.lightAtten = {1.0f, 0.05f, 0.001f};
+	} else if (type == Game::ObjectType::AreaLight) {
+		obj.lightIntensity = 5.0f;
+		obj.lightRange = 20.0f;
+		obj.lightAtten = {1.0f, 0.05f, 0.001f};
+		obj.lightSize = {4.0f, 2.0f}; // デフォルトサイズ
+	}
 
 	switch (type) {
 	case Game::ObjectType::Cube:
@@ -144,6 +210,27 @@ void World::CreateObject(Game::ObjectType type, const Engine::Vector3& pos) {
 	case Game::ObjectType::Ball:
 		obj.name = "Ball";
 		obj.meshHandle = ballMesh_;
+		break;
+	case Game::ObjectType::DirectionalLight:
+		obj.name = "DirectionalLight";
+		obj.meshHandle = cubeMesh_;
+		obj.transform.scale = {0.5f, 0.5f, 0.5f};
+		break;
+	case Game::ObjectType::PointLight:
+		obj.name = "PointLight";
+		obj.meshHandle = cubeMesh_;
+		obj.transform.scale = {0.3f, 0.3f, 0.3f};
+		break;
+	case Game::ObjectType::SpotLight:
+		obj.name = "SpotLight";
+		obj.meshHandle = cubeMesh_;
+		obj.transform.scale = {0.3f, 0.3f, 0.5f};
+		break;
+	// ★追加
+	case Game::ObjectType::AreaLight:
+		obj.name = "AreaLight";
+		obj.meshHandle = cubeMesh_;
+		obj.transform.scale = {obj.lightSize.x, obj.lightSize.y, 0.1f};
 		break;
 	default:
 		obj.name = "Unknown";
@@ -171,18 +258,15 @@ void World::CreateObject(Game::ObjectType type, const Engine::Vector3& pos) {
 	objects_.push_back(obj);
 }
 
-void World::CreateObjectFromFile(const std::string& objFileName, const Engine::Vector3& pos) {
-	Engine::GameObject obj;
+void World::CreateObjectFromFile(const std::string& objFileName, const Vector3& pos) {
+	GameObject obj;
 	obj.transform.translate = pos;
 	obj.transform.scale = {1, 1, 1};
 	obj.textureHandle = checkTex_;
 	obj.type = static_cast<uint32_t>(Game::ObjectType::Model);
-
 	obj.meshHandle = GetMeshHandleFromFile(objFileName);
-
 	std::filesystem::path p(objFileName);
 	obj.name = p.stem().string();
-
 	int count = 0;
 	std::string baseName = obj.name;
 	std::string newName = baseName;
@@ -203,18 +287,18 @@ void World::CreateObjectFromFile(const std::string& objFileName, const Engine::V
 	objects_.push_back(obj);
 }
 
-void World::DeleteObject(Engine::GameObject* ptr) {
+void World::DeleteObject(GameObject* ptr) {
 	if (!ptr)
 		return;
-	auto it = std::find_if(objects_.begin(), objects_.end(), [ptr](const Engine::GameObject& o) { return &o == ptr; });
+	auto it = std::find_if(objects_.begin(), objects_.end(), [ptr](const GameObject& o) { return &o == ptr; });
 	if (it != objects_.end())
 		objects_.erase(it);
 }
 
-Engine::GameObject* World::CastRay(const Engine::Vector3& origin, const Engine::Vector3& dir, float& hitDist) {
-	Engine::GameObject* closestObj = nullptr;
+GameObject* World::CastRay(const Vector3& origin, const Vector3& dir, float& hitDist) {
+	GameObject* closestObj = nullptr;
 	float minT = std::numeric_limits<float>::infinity();
-	Engine::Vector3 min, max;
+	Vector3 min, max;
 	for (auto& obj : objects_) {
 		if (!obj.isVisible)
 			continue;
@@ -231,34 +315,28 @@ Engine::GameObject* World::CastRay(const Engine::Vector3& origin, const Engine::
 	return closestObj;
 }
 
-// セーブ機能
 void World::Save(const std::string& filename) {
 	std::ofstream ofs(filename);
 	if (!ofs)
 		return;
-
-	// ヘッダーに Color(R,G,B,A) と TextureName を追加
-	ofs << "Name,Type,Tx,Ty,Tz,Rx,Ry,Rz,Sx,Sy,Sz,Cr,Cg,Cb,Ca,TexName\n";
-
+	// Headerに LSizeX, LSizeY を追加
+	ofs << "Name,Type,Tx,Ty,Tz,Rx,Ry,Rz,Sx,Sy,Sz,Cr,Cg,Cb,Ca,TexName,LRange,LAx,LAy,LAz,LIn,LOut,LInt,LSx,LSy\n";
 	for (const auto& obj : objects_) {
 		ofs << obj.name << "," << obj.type << "," << obj.transform.translate.x << "," << obj.transform.translate.y << "," << obj.transform.translate.z << "," << obj.transform.rotate.x << ","
-		    << obj.transform.rotate.y << "," << obj.transform.rotate.z << "," << obj.transform.scale.x << "," << obj.transform.scale.y << "," << obj.transform.scale.z
-		    << ","
-		    // ★追加: 色とテクスチャ名を出力
-		    << obj.color.x << "," << obj.color.y << "," << obj.color.z << "," << obj.color.w << "," << (obj.textureName.empty() ? "DEFAULT" : obj.textureName) << "\n";
+		    << obj.transform.rotate.y << "," << obj.transform.rotate.z << "," << obj.transform.scale.x << "," << obj.transform.scale.y << "," << obj.transform.scale.z << "," << obj.color.x << ","
+		    << obj.color.y << "," << obj.color.z << "," << obj.color.w << "," << (obj.textureName.empty() ? "DEFAULT" : obj.textureName) << "," << obj.lightRange << "," << obj.lightAtten.x << ","
+		    << obj.lightAtten.y << "," << obj.lightAtten.z << "," << obj.lightInnerCos << "," << obj.lightOuterCos << "," << obj.lightIntensity << "," << obj.lightSize.x << "," << obj.lightSize.y
+		    << "\n";
 	}
 }
 
-// ロード機能
 void World::Load(const std::string& filename) {
 	std::ifstream ifs(filename);
 	if (!ifs)
 		return;
-
 	objects_.clear();
 	std::string line;
-	std::getline(ifs, line); // ヘッダ読み飛ばし
-
+	std::getline(ifs, line);
 	while (std::getline(ifs, line)) {
 		std::stringstream ss(line);
 		std::string segment;
@@ -268,105 +346,82 @@ void World::Load(const std::string& filename) {
 		}
 		if (seglist.size() < 11)
 			continue;
-
 		Game::ObjectType type = (Game::ObjectType)std::stoi(seglist[1]);
-		Engine::Vector3 t = {std::stof(seglist[2]), std::stof(seglist[3]), std::stof(seglist[4])};
-
-		Engine::GameObject obj;
-		obj.transform.translate = t;
-
-		// 共通設定
-		obj.textureHandle = checkTex_;
-		obj.type = static_cast<uint32_t>(type);
+		GameObject obj;
+		obj.type = (uint32_t)type;
 		obj.name = seglist[0];
+		obj.textureHandle = checkTex_;
+		obj.transform.translate = {std::stof(seglist[2]), std::stof(seglist[3]), std::stof(seglist[4])};
 		obj.transform.rotate = {std::stof(seglist[5]), std::stof(seglist[6]), std::stof(seglist[7])};
 		obj.transform.scale = {std::stof(seglist[8]), std::stof(seglist[9]), std::stof(seglist[10])};
-
-		// ★追加: 色の読み込み (互換性のため列数をチェック)
-		if (seglist.size() >= 15) {
-			obj.color.x = std::stof(seglist[11]);
-			obj.color.y = std::stof(seglist[12]);
-			obj.color.z = std::stof(seglist[13]);
-			obj.color.w = std::stof(seglist[14]);
-		}
-
-		// ★追加: テクスチャ名の読み込みとロード
+		if (seglist.size() >= 15)
+			obj.color = {std::stof(seglist[11]), std::stof(seglist[12]), std::stof(seglist[13]), std::stof(seglist[14])};
 		if (seglist.size() >= 16) {
 			std::string texName = seglist[15];
 			if (texName != "DEFAULT" && !texName.empty()) {
 				obj.textureName = texName;
-				// レンダラーを使ってテクスチャをロードし、ハンドルを設定
-				// (パスは Resources/ を補完)
-				std::string path = "Resources/" + texName;
-				uint32_t h = renderer_->LoadTexture2D(path);
-				if (h != 0) {
+				uint32_t h = renderer_->LoadTexture2D("Resources/" + texName);
+				if (h != 0)
 					obj.textureHandle = h;
-				}
 			}
 		}
+		if (seglist.size() >= 23) {
+			obj.lightRange = std::stof(seglist[16]);
+			obj.lightAtten = {std::stof(seglist[17]), std::stof(seglist[18]), std::stof(seglist[19])};
+			obj.lightInnerCos = std::stof(seglist[20]);
+			obj.lightOuterCos = std::stof(seglist[21]);
+			obj.lightIntensity = std::stof(seglist[22]);
+		}
+		// ★追加: サイズ読み込み
+		if (seglist.size() >= 25) {
+			obj.lightSize = {std::stof(seglist[23]), std::stof(seglist[24])};
+		}
 
-		// メッシュ割り当て
-		if (type == Game::ObjectType::Cube)
+		switch (type) {
+		case Game::ObjectType::Cube:
 			obj.meshHandle = cubeMesh_;
-		else if (type == Game::ObjectType::Slope)
+			break;
+		case Game::ObjectType::Slope:
 			obj.meshHandle = ballMesh_;
-		else if (type == Game::ObjectType::LongFloor)
+			break;
+		case Game::ObjectType::LongFloor:
 			obj.meshHandle = longFloorMesh_;
-		else if (type == Game::ObjectType::Ball)
+			break;
+		case Game::ObjectType::Ball:
 			obj.meshHandle = ballMesh_;
-		else {
-			// Modelタイプのメッシュ復元
+			break;
+		case Game::ObjectType::DirectionalLight:
+		case Game::ObjectType::PointLight:
+		case Game::ObjectType::SpotLight:
+		case Game::ObjectType::AreaLight:
+			obj.meshHandle = cubeMesh_;
+			break;
+		case Game::ObjectType::Model: {
 			std::string estimatedPath = seglist[0];
 			size_t under = estimatedPath.find_last_of('_');
-			if (under != std::string::npos && std::isdigit(estimatedPath[under + 1])) {
+			if (under != std::string::npos && std::isdigit(estimatedPath[under + 1]))
 				estimatedPath = estimatedPath.substr(0, under);
-			}
-			obj.meshHandle = GetMeshHandleFromFile(estimatedPath + ".obj");
+			if (std::filesystem::exists("Resources/" + estimatedPath + ".glb"))
+				obj.meshHandle = GetMeshHandleFromFile(estimatedPath + ".glb");
+			else if (std::filesystem::exists("Resources/" + estimatedPath + ".gltf"))
+				obj.meshHandle = GetMeshHandleFromFile(estimatedPath + ".gltf");
+			else
+				obj.meshHandle = GetMeshHandleFromFile(estimatedPath + ".obj");
+			break;
 		}
-
+		default:
+			obj.meshHandle = cubeMesh_;
+			break;
+		}
 		objects_.push_back(obj);
 	}
 }
 
-Engine::GameObject* World::DuplicateObject(Engine::GameObject* src) {
+GameObject* World::DuplicateObject(GameObject* src) {
 	if (!src)
 		return nullptr;
-	Engine::GameObject newObj = *src;
-
-	std::string baseName = src->name;
-	std::string copySuffix = "_Copy";
-	while (baseName.length() >= copySuffix.length() && baseName.compare(baseName.length() - copySuffix.length(), copySuffix.length(), copySuffix) == 0) {
-		baseName = baseName.substr(0, baseName.length() - copySuffix.length());
-	}
-	std::string rootName = baseName;
-	int number = 0;
-	size_t lastUnderscore = baseName.find_last_of('_');
-	if (lastUnderscore != std::string::npos) {
-		std::string numPart = baseName.substr(lastUnderscore + 1);
-		if (!numPart.empty() && std::all_of(numPart.begin(), numPart.end(), [](unsigned char c) { return std::isdigit(c); })) {
-			try {
-				number = std::stoi(numPart);
-				rootName = baseName.substr(0, lastUnderscore);
-			} catch (...) {
-			}
-		}
-	}
-	int newNumber = number + 1;
-	std::string candidateName;
-	while (true) {
-		candidateName = rootName + "_" + std::to_string(newNumber);
-		bool exists = false;
-		for (const auto& obj : objects_) {
-			if (obj.name == candidateName) {
-				exists = true;
-				break;
-			}
-		}
-		if (!exists)
-			break;
-		newNumber++;
-	}
-	newObj.name = candidateName;
+	GameObject newObj = *src;
+	newObj.name += "_Copy";
 	objects_.push_back(newObj);
 	return &objects_.back();
 }
