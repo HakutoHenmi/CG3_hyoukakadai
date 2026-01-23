@@ -1,7 +1,7 @@
 #include "Model.h"
 #include "d3dx12.h"
 #include <DirectXTex.h>
-#include <Windows.h> // OutputDebugString用
+#include <Windows.h>
 #include <cassert>
 #include <filesystem>
 #include <string>
@@ -22,6 +22,28 @@ static std::wstring ToWide(const std::string& s) {
 	std::wstring w(n - 1, 0);
 	MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
 	return w;
+}
+
+// Assimp行列 -> Engine::Matrix4x4 変換
+static Matrix4x4 AiToMat(const aiMatrix4x4& m) {
+	Matrix4x4 out;
+	out.m[0][0] = m.a1;
+	out.m[0][1] = m.a2;
+	out.m[0][2] = m.a3;
+	out.m[0][3] = m.a4;
+	out.m[1][0] = m.b1;
+	out.m[1][1] = m.b2;
+	out.m[1][2] = m.b3;
+	out.m[1][3] = m.b4;
+	out.m[2][0] = m.c1;
+	out.m[2][1] = m.c2;
+	out.m[2][2] = m.c3;
+	out.m[2][3] = m.c4;
+	out.m[3][0] = m.d1;
+	out.m[3][1] = m.d2;
+	out.m[3][2] = m.d3;
+	out.m[3][3] = m.d4;
+	return Matrix4x4::Transpose(out);
 }
 
 // --------------------- GPU ユーティリティ (変更なし) ---------------------
@@ -85,36 +107,14 @@ ComPtr<ID3D12Resource> Model::UploadTextureData(ID3D12Resource* texture, const D
 
 static Node ReadNode(aiNode* node) {
 	Node result;
-	aiMatrix4x4 m = node->mTransformation;
-	m.Transpose();
-	result.localMatrix.m[0][0] = m.a1;
-	result.localMatrix.m[0][1] = m.a2;
-	result.localMatrix.m[0][2] = m.a3;
-	result.localMatrix.m[0][3] = m.a4;
-	result.localMatrix.m[1][0] = m.b1;
-	result.localMatrix.m[1][1] = m.b2;
-	result.localMatrix.m[1][2] = m.b3;
-	result.localMatrix.m[1][3] = m.b4;
-	result.localMatrix.m[2][0] = m.c1;
-	result.localMatrix.m[2][1] = m.c2;
-	result.localMatrix.m[2][2] = m.c3;
-	result.localMatrix.m[2][3] = m.c4;
-	result.localMatrix.m[3][0] = m.d1;
-	result.localMatrix.m[3][1] = m.d2;
-	result.localMatrix.m[3][2] = m.d3;
-	result.localMatrix.m[3][3] = m.d4;
-
+	result.localMatrix = AiToMat(node->mTransformation);
 	result.name = node->mName.C_Str();
-
 	result.meshIndices.resize(node->mNumMeshes);
-	for (unsigned int i = 0; i < node->mNumMeshes; ++i) {
+	for (unsigned int i = 0; i < node->mNumMeshes; ++i)
 		result.meshIndices[i] = node->mMeshes[i];
-	}
-
 	result.children.resize(node->mNumChildren);
-	for (unsigned int i = 0; i < node->mNumChildren; ++i) {
+	for (unsigned int i = 0; i < node->mNumChildren; ++i)
 		result.children[i] = ReadNode(node->mChildren[i]);
-	}
 	return result;
 }
 
@@ -123,70 +123,84 @@ ModelData Model::LoadModelFile(const std::string& dir, const std::string& file) 
 	Assimp::Importer importer;
 	std::string filePath = dir + "/" + file;
 
-	// ファイル存在チェック
 	if (!std::filesystem::exists(filePath)) {
-		std::string msg = "Error: File not found: " + filePath + "\n";
-		OutputDebugStringA(msg.c_str());
+		OutputDebugStringA(("Error: File not found: " + filePath + "\n").c_str());
 		assert(false && "File not found");
 		return modelData;
 	}
 
-	// フラグ追加: 法線がない場合に自動生成する (aiProcess_GenNormals)
-	const aiScene* scene = importer.ReadFile(
-	    filePath.c_str(),
-	    aiProcess_FlipWindingOrder | aiProcess_FlipUVs | aiProcess_Triangulate | aiProcess_GenNormals // ★追加: 法線がない場合に計算する
-	);
+	// 座標系変換フラグ(ConvertToLeftHanded)を使用
+	const aiScene* scene =
+	    importer.ReadFile(filePath.c_str(), aiProcess_FlipWindingOrder | aiProcess_FlipUVs | aiProcess_Triangulate | aiProcess_GenNormals | aiProcess_LimitBoneWeights | aiProcess_ConvertToLeftHanded);
 
 	if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode) {
-		// エラー内容を出力ウィンドウに表示
-		std::string err = importer.GetErrorString();
-		OutputDebugStringA("Assimp Error: ");
-		OutputDebugStringA(err.c_str());
-		OutputDebugStringA("\n");
+		OutputDebugStringA(("Assimp Error: " + std::string(importer.GetErrorString()) + "\n").c_str());
 		assert(false && "Assimp ReadFile failed");
 		return modelData;
 	}
 
-	// 1. Mesh
+	// 1. Mesh Parsing
 	for (unsigned int i = 0; i < scene->mNumMeshes; ++i) {
 		aiMesh* mesh = scene->mMeshes[i];
 		MeshData meshData;
 		meshData.materialIndex = mesh->mMaterialIndex;
 
+		meshData.vertices.resize(mesh->mNumVertices);
 		for (unsigned int v = 0; v < mesh->mNumVertices; ++v) {
-			aiVector3D& pos = mesh->mVertices[v];
+			VertexData& vertex = meshData.vertices[v];
 
-			// ★修正: 安全な法線取得（GenNormalsでも生成できなかった場合の保険）
-			aiVector3D nrm = {0, 1, 0};
-			if (mesh->HasNormals()) {
-				nrm = mesh->mNormals[v];
-			}
+			aiVector3D pos = mesh->mVertices[v];
+			aiVector3D nrm = mesh->HasNormals() ? mesh->mNormals[v] : aiVector3D(0, 1, 0);
+			aiVector3D uv = mesh->HasTextureCoords(0) ? mesh->mTextureCoords[0][v] : aiVector3D(0, 0, 0);
 
-			// ★修正: 安全なUV取得
-			aiVector3D uv = {0, 0, 0};
-			if (mesh->HasTextureCoords(0)) {
-				uv = mesh->mTextureCoords[0][v];
-			}
-
-			VertexData vertex{};
 			vertex.position = {pos.x, pos.y, pos.z, 1.0f};
 			vertex.normal = {nrm.x, nrm.y, nrm.z};
 			vertex.texcoord = {uv.x, uv.y};
 
-			// ★修正: 安全な頂点カラー取得
 			if (mesh->HasVertexColors(0)) {
 				vertex.color = {mesh->mColors[0][v].r, mesh->mColors[0][v].g, mesh->mColors[0][v].b, mesh->mColors[0][v].a};
 			} else {
 				vertex.color = {1.0f, 1.0f, 1.0f, 1.0f};
 			}
 
-			// 座標系の補正 (右手->左手)
-			vertex.position.x *= -1.0f;
-			vertex.normal.x *= -1.0f;
-
-			meshData.vertices.push_back(vertex);
+			// ボーンウェイト初期化
+			for (int b = 0; b < kMaxBoneInfluence; ++b) {
+				vertex.boneIndices[b] = 0;
+				vertex.weights[b] = 0.0f;
+			}
 		}
 
+		// ボーン読み込み
+		for (unsigned int b = 0; b < mesh->mNumBones; ++b) {
+			aiBone* bone = mesh->mBones[b];
+			std::string boneName = bone->mName.C_Str();
+			int boneIndex = 0;
+
+			if (modelData.boneMapping.find(boneName) == modelData.boneMapping.end()) {
+				boneIndex = (int)modelData.bones.size();
+				BoneInfo bi;
+				bi.name = boneName;
+				bi.offsetMatrix = AiToMat(bone->mOffsetMatrix);
+				modelData.bones.push_back(bi);
+				modelData.boneMapping[boneName] = boneIndex;
+			} else {
+				boneIndex = modelData.boneMapping[boneName];
+			}
+
+			for (unsigned int w = 0; w < bone->mNumWeights; ++w) {
+				unsigned int vertexId = bone->mWeights[w].mVertexId;
+				float weight = bone->mWeights[w].mWeight;
+				for (int slot = 0; slot < kMaxBoneInfluence; ++slot) {
+					if (meshData.vertices[vertexId].weights[slot] == 0.0f) {
+						meshData.vertices[vertexId].boneIndices[slot] = boneIndex;
+						meshData.vertices[vertexId].weights[slot] = weight;
+						break;
+					}
+				}
+			}
+		}
+
+		// Indices
 		for (unsigned int f = 0; f < mesh->mNumFaces; ++f) {
 			aiFace& face = mesh->mFaces[f];
 			for (unsigned int j = 0; j < face.mNumIndices; ++j) {
@@ -217,9 +231,8 @@ ModelData Model::LoadModelFile(const std::string& dir, const std::string& file) 
 			Animation anim;
 			anim.name = aiAnim->mName.C_Str();
 			anim.duration = (float)aiAnim->mDuration;
-			anim.ticksPerSecond = (float)aiAnim->mTicksPerSecond;
-			if (anim.ticksPerSecond == 0.0f)
-				anim.ticksPerSecond = 25.0f;
+			// ★修正: glTFなど秒単位(Ticks=0)の場合は、25ではなく1.0を採用する
+			anim.ticksPerSecond = (float)aiAnim->mTicksPerSecond != 0 ? (float)aiAnim->mTicksPerSecond : 1.0f;
 
 			for (unsigned int c = 0; c < aiAnim->mNumChannels; ++c) {
 				aiNodeAnim* ch = aiAnim->mChannels[c];
@@ -228,16 +241,14 @@ ModelData Model::LoadModelFile(const std::string& dir, const std::string& file) 
 
 				for (unsigned int k = 0; k < ch->mNumPositionKeys; ++k) {
 					aiVectorKey& key = ch->mPositionKeys[k];
-					// 位置も座標系補正が必要(x反転)
 					na.translations.push_back({
-					    (float)key.mTime, {(float)key.mValue.x * -1.0f, (float)key.mValue.y, (float)key.mValue.z}
+					    (float)key.mTime, {(float)key.mValue.x, (float)key.mValue.y, (float)key.mValue.z}
                     });
 				}
 				for (unsigned int k = 0; k < ch->mNumRotationKeys; ++k) {
 					aiQuatKey& key = ch->mRotationKeys[k];
-					// クォータニオン補正: 簡易的に X, Y要素を反転
 					na.rotations.push_back({
-					    (float)key.mTime, {(float)key.mValue.x, (float)-key.mValue.y, (float)-key.mValue.z, (float)key.mValue.w}
+					    (float)key.mTime, {(float)key.mValue.x, (float)key.mValue.y, (float)key.mValue.z, (float)key.mValue.w}
                     });
 				}
 				for (unsigned int k = 0; k < ch->mNumScalingKeys; ++k) {

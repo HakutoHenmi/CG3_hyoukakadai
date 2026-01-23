@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <functional> // ★追加: DrawSkeleton用
 #include <numeric>
 
 #include <DirectXMath.h>
@@ -43,7 +44,6 @@ Renderer::~Renderer() { Shutdown(); }
 
 bool Renderer::Initialize(WindowDX* window) {
 	instance_ = this;
-
 	window_ = window;
 	if (!window_)
 		return false;
@@ -91,10 +91,6 @@ bool Renderer::Initialize(WindowDX* window) {
 	lightCB_.ambientColor = Vector3{0.1f, 0.1f, 0.1f};
 
 	if (!InitPipelines())
-		return false;
-
-	// PostProcess
-	if (!InitPostProcess_())
 		return false;
 
 	ppEnabled_ = true;
@@ -174,26 +170,17 @@ void Renderer::BeginFrame(const float clearColorRGBA[4]) {
 		}
 	}
 
-	// -----------------------------
-	// ポストOFF：backbufferへ直接描く
-	// -----------------------------
 	if (!ppEnabled_ || !ppSceneColor_) {
 		auto rtv = window_->GetCurrentRTV();
 		auto dsv = window_->DSV_CPU(0);
 		list_->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
-
-		// 引数のクリア色を使う
 		list_->ClearRenderTargetView(rtv, clearColorRGBA, 0, nullptr);
 		list_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
-
 		list_->RSSetViewports(1, &viewport_);
 		list_->RSSetScissorRects(1, &scissor_);
 		return;
 	}
 
-	// -----------------------------
-	// ポストON：offscreenへ描く
-	// -----------------------------
 	if (ppSceneState_ != D3D12_RESOURCE_STATE_RENDER_TARGET) {
 		auto b = CD3DX12_RESOURCE_BARRIER::Transition(ppSceneColor_.Get(), ppSceneState_, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		list_->ResourceBarrier(1, &b);
@@ -203,10 +190,8 @@ void Renderer::BeginFrame(const float clearColorRGBA[4]) {
 	auto rtv = ppRtv_;
 	auto dsv = window_->DSV_CPU(0);
 	list_->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
-
 	list_->ClearRenderTargetView(rtv, clearColorRGBA, 0, nullptr);
 	list_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
-
 	list_->RSSetViewports(1, &viewport_);
 	list_->RSSetScissorRects(1, &scissor_);
 }
@@ -216,14 +201,12 @@ void Renderer::EndFrame() {
 		return;
 	}
 
-	// RT -> PSR
 	if (ppSceneState_ != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
 		auto b = CD3DX12_RESOURCE_BARRIER::Transition(ppSceneColor_.Get(), ppSceneState_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 		list_->ResourceBarrier(1, &b);
 		ppSceneState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	}
 
-	// BackBuffer
 	ID3D12Resource* backBuffer = window_->GetCurrentBackBufferResource();
 	auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 	list_->ResourceBarrier(1, &barrier);
@@ -240,15 +223,12 @@ void Renderer::EndFrame() {
 	ID3D12DescriptorHeap* heaps[] = {srvHeap_};
 	list_->SetDescriptorHeaps(1, heaps);
 
-	// PostProcess CB
 	ppParams_.time += 1.0f / 60.0f;
 
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)
 #endif
-	// ★修正: 明示的なパディングを追加して256バイトに合わせ、警告C4324を回避
-	// 8つのfloatメンバ(32バイト) + 56個のfloatパディング(224バイト) = 256バイト
 	struct alignas(256) CBPost {
 		float time;
 		float noiseStrength;
@@ -277,8 +257,7 @@ void Renderer::EndFrame() {
 	const uint32_t off = upload_[fi].Allocate(sizeof(CBPost), 256);
 	if (off != UINT32_MAX) {
 		std::memcpy(upload_[fi].mapped + off, &cb, sizeof(CBPost));
-		const D3D12_GPU_VIRTUAL_ADDRESS cbAddr = upload_[fi].buffer->GetGPUVirtualAddress() + off;
-		list_->SetGraphicsRootConstantBufferView(0, cbAddr);
+		list_->SetGraphicsRootConstantBufferView(0, upload_[fi].buffer->GetGPUVirtualAddress() + off);
 	}
 
 	list_->SetGraphicsRootDescriptorTable(1, ppSrvGpu_);
@@ -297,11 +276,10 @@ void Renderer::SetCamera(const Camera& camera) {
 
 uint32_t Renderer::AllocateSrvIndex() { return srvCursor_++; }
 
-// Helper: 再帰的なノード変換
 static void ConvertNode(const Engine::Node& src, Renderer::Node& dst) {
 	dst.name = src.name;
 	dst.localMatrix = src.localMatrix;
-	dst.defaultMatrix = src.localMatrix; // 初期ポーズを保存
+	dst.defaultMatrix = src.localMatrix;
 	dst.subMeshIndices = src.meshIndices;
 	dst.children.resize(src.children.size());
 	for (size_t i = 0; i < src.children.size(); ++i) {
@@ -309,9 +287,6 @@ static void ConvertNode(const Engine::Node& src, Renderer::Node& dst) {
 	}
 }
 
-// -----------------------------------------------------------
-// Animation Helpers (補間計算)
-// -----------------------------------------------------------
 template<typename T> static int FindKey(float time, const std::vector<Engine::Keyframe<T>>& keys) {
 	for (size_t i = 0; i < keys.size() - 1; i++) {
 		if (time < keys[i + 1].time)
@@ -374,13 +349,10 @@ static Vector3 InterpolateScale(float time, const std::vector<Engine::Keyframe<X
 	return {res.x, res.y, res.z};
 }
 
-// 再帰的にノード行列を更新
-void Renderer::UpdateNodeRecursive(Node& node, const Engine::Animation& anim, float time) {
-	// このノードに対するアニメーションチャンネルがあるか検索
+void Renderer::UpdateNodeRecursive(Node& node, const Matrix4x4& parentMat, const Engine::Animation& anim, float time) {
 	auto it = anim.nodeAnimations.find(node.name);
 	if (it != anim.nodeAnimations.end()) {
 		const auto& channel = it->second;
-
 		Vector3 S = {1, 1, 1};
 		Vector4 R = {0, 0, 0, 1};
 		Vector3 T = {0, 0, 0};
@@ -392,7 +364,6 @@ void Renderer::UpdateNodeRecursive(Node& node, const Engine::Animation& anim, fl
 		if (!channel.translations.empty())
 			T = InterpolatePos(time, channel.translations);
 
-		// 行列合成: Scale -> Rotate -> Translate
 		Matrix4x4 matS = Matrix4x4::MakeScale(S);
 		Matrix4x4 matR = Matrix4x4::MakeRotateQuaternion(R);
 		Matrix4x4 matT = Matrix4x4::MakeTranslate(T);
@@ -400,12 +371,13 @@ void Renderer::UpdateNodeRecursive(Node& node, const Engine::Animation& anim, fl
 		node.localMatrix = Matrix4x4::Multiply(matS, Matrix4x4::Multiply(matR, matT));
 	}
 
+	node.globalMatrix = Matrix4x4::Multiply(node.localMatrix, parentMat);
+
 	for (auto& child : node.children) {
-		UpdateNodeRecursive(child, anim, time);
+		UpdateNodeRecursive(child, node.globalMatrix, anim, time);
 	}
 }
 
-// アニメーション更新のメイン関数
 void Renderer::UpdateModelAnimation(MeshHandle meshHandle, float time, bool loop, int animIndex) {
 	if (meshHandle == 0 || meshHandle >= meshes_.size())
 		return;
@@ -420,7 +392,6 @@ void Renderer::UpdateModelAnimation(MeshHandle meshHandle, float time, bool loop
 
 	const auto& anim = mesh.animations[animIndex];
 
-	// 時間正規化（秒単位）
 	float duration = anim.duration;
 	float ticksPerSec = (anim.ticksPerSecond != 0.0f) ? anim.ticksPerSecond : 1.0f;
 
@@ -432,10 +403,21 @@ void Renderer::UpdateModelAnimation(MeshHandle meshHandle, float time, bool loop
 		timeInTicks = duration;
 	}
 
-	UpdateNodeRecursive(mesh.rootNode, anim, timeInTicks);
+	UpdateNodeRecursive(mesh.rootNode, Matrix4x4::Identity(), anim, timeInTicks);
+	ComputeBoneMatrices(mesh, mesh.rootNode);
 }
 
-// LoadTexture2D の実装
+void Renderer::ComputeBoneMatrices(Mesh& mesh, const Node& node) {
+	auto it = mesh.boneMapping.find(node.name);
+	if (it != mesh.boneMapping.end()) {
+		int boneIndex = it->second;
+		mesh.boneCBData.bones[boneIndex] = Matrix4x4::Multiply(mesh.bones[boneIndex].offsetMatrix, node.globalMatrix);
+	}
+	for (const auto& child : node.children) {
+		ComputeBoneMatrices(mesh, child);
+	}
+}
+
 Renderer::TextureHandle Renderer::LoadTexture2D(const std::string& filePath, bool sRGB) {
 	if (filePath.empty())
 		return 0;
@@ -472,8 +454,8 @@ Renderer::TextureHandle Renderer::LoadTexture2D(const std::string& filePath, boo
 	ComPtr<ID3D12Resource> upload;
 	UINT64 uploadSize = 0;
 	{
-		D3D12_RESOURCE_DESC texDesc = tex->GetDesc();
-		dev_->GetCopyableFootprints(&texDesc, 0, 1, 0, nullptr, nullptr, nullptr, &uploadSize);
+		D3D12_RESOURCE_DESC desc = tex->GetDesc();
+		dev_->GetCopyableFootprints(&desc, 0, 1, 0, nullptr, nullptr, nullptr, &uploadSize);
 		CD3DX12_HEAP_PROPERTIES heapUpload(D3D12_HEAP_TYPE_UPLOAD);
 		CD3DX12_RESOURCE_DESC upDesc = CD3DX12_RESOURCE_DESC::Buffer(uploadSize);
 		dev_->CreateCommittedResource(&heapUpload, D3D12_HEAP_FLAG_NONE, &upDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
@@ -532,6 +514,7 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 	auto it = meshCache_.find(objFilePath);
 	if (it != meshCache_.end())
 		return it->second;
+
 	std::string dir, file;
 	size_t p = objFilePath.find_last_of("/\\");
 	if (p == std::string::npos) {
@@ -547,22 +530,46 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 		return 0;
 
 	Mesh mesh{};
-	// SubMeshes構築
+	// ★追加: ボーン有無チェック
+	bool hasBones = !md.bones.empty();
+
 	for (const auto& srcMesh : md.meshes) {
 		SubMesh sm{};
 		sm.materialIndex = srcMesh.materialIndex;
 		sm.indexCount = (uint32_t)srcMesh.indices.size();
+		sm.isSkinned = hasBones; // ★セット
 
 		struct V3D {
-			float px, py, pz;
-			float nx, ny, nz;
-			float u, v;
-			float r, g, b, a;
+			float p[3];
+			float n[3];
+			float u[2];
+			float c[4];
+			float w[4];
+			int32_t i[4];
 		};
 		std::vector<V3D> verts;
 		verts.reserve(srcMesh.vertices.size());
 		for (const auto& v : srcMesh.vertices) {
-			verts.push_back({v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.texcoord.x, v.texcoord.y, v.color.x, v.color.y, v.color.z, v.color.w});
+			V3D vd;
+			vd.p[0] = v.position.x;
+			vd.p[1] = v.position.y;
+			vd.p[2] = v.position.z;
+			vd.n[0] = v.normal.x;
+			vd.n[1] = v.normal.y;
+			vd.n[2] = v.normal.z;
+			vd.u[0] = v.texcoord.x;
+			vd.u[1] = v.texcoord.y;
+			vd.c[0] = v.color.x;
+			vd.c[1] = v.color.y;
+			vd.c[2] = v.color.z;
+			vd.c[3] = v.color.w;
+
+			// ★ウェイトとインデックスのコピー
+			for (int k = 0; k < 4; ++k) {
+				vd.w[k] = v.weights[k];
+				vd.i[k] = v.boneIndices[k];
+			}
+			verts.push_back(vd);
 		}
 		const UINT vbBytes = (UINT)(sizeof(V3D) * verts.size());
 		D3D12_HEAP_PROPERTIES heap{};
@@ -597,10 +604,12 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 		mesh.subMeshes.push_back(sm);
 	}
 
-	// 階層構造コピー
 	ConvertNode(md.rootNode, mesh.rootNode);
-	// アニメーションデータコピー
 	mesh.animations = md.animations;
+
+	// ★追加: ボーン情報コピー
+	mesh.bones = md.bones;
+	mesh.boneMapping = md.boneMapping;
 
 	const MeshHandle handle = (MeshHandle)meshes_.size();
 	meshes_.push_back(mesh);
@@ -608,7 +617,37 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 	return handle;
 }
 
-void Renderer::DrawNodeRecursive(const Node& node, const Matrix4x4& parentMat, const Mesh& mesh, TextureHandle texH, const Vector4& mulColor) {
+// ★追加: デバッグ表示用のスケルトン描画
+void Renderer::DrawSkeleton(MeshHandle meshH, const Transform& transform) {
+	if (meshH == 0 || meshH >= meshes_.size())
+		return;
+	const auto& mesh = meshes_[meshH];
+	Matrix4x4 worldMat = transform.ToMatrix();
+
+	// 再帰ラムダでノード位置を描画
+	std::function<void(const Node&)> drawNode = [&](const Node& node) {
+		Matrix4x4 currWorld = Matrix4x4::Multiply(node.globalMatrix, worldMat);
+		Vector3 currPos = {currWorld.m[3][0], currWorld.m[3][1], currWorld.m[3][2]};
+
+		// 関節位置に小さな白いCubeを表示 (MeshHandle=0はCubeと仮定)
+		Transform jointTr;
+		jointTr.translate = currPos;
+		jointTr.scale = {0.05f, 0.05f, 0.05f};
+		// DrawMeshを呼ぶ (再帰呼び出しを防ぐため、単純なCubeとして描画)
+		// 注意: ここで呼ぶDrawMesh内でさらにDrawSkeletonを呼ばないように注意(呼び出し元で制御)
+		// テクスチャは0番(Checker)などを仮指定
+		DrawMesh(0, 0, jointTr, {1, 1, 1, 1});
+
+		for (const auto& child : node.children) {
+			drawNode(child);
+		}
+	};
+
+	drawNode(mesh.rootNode);
+}
+
+void Renderer::DrawNodeRecursive(
+    const Node& node, const Matrix4x4& parentMat, const Mesh& mesh, TextureHandle texH, const Vector4& mulColor, D3D12_GPU_VIRTUAL_ADDRESS boneCBAddr, const Matrix4x4& objectWorldMat) {
 	Matrix4x4 currentMat = Matrix4x4::Multiply(node.localMatrix, parentMat);
 	const uint32_t fi = window_->FrameIndex();
 
@@ -625,13 +664,25 @@ void Renderer::DrawNodeRecursive(const Node& node, const Matrix4x4& parentMat, c
 			Matrix4x4 world;
 			Matrix4x4 worldInvT;
 			float color[4];
+			// ★追加: スキニングフラグ
+			int isSkinned;
+			float pad[3];
 		};
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
 		CBObj cb{};
-		cb.world = currentMat;
-		XMMATRIX xmWorld = M4ToXM(currentMat);
+
+		// ★スキニング時はオブジェクト全体のワールド行列を使用し、頂点はボーンで変形させる
+		if (subMesh.isSkinned) {
+			cb.world = objectWorldMat;
+			cb.isSkinned = 1;
+		} else {
+			cb.world = currentMat;
+			cb.isSkinned = 0;
+		}
+
+		XMMATRIX xmWorld = M4ToXM(cb.world);
 		XMVECTOR det;
 		cb.worldInvT = XMToM4(XMMatrixTranspose(XMMatrixInverse(&det, xmWorld)));
 		cb.color[0] = mulColor.x;
@@ -645,6 +696,12 @@ void Renderer::DrawNodeRecursive(const Node& node, const Matrix4x4& parentMat, c
 		std::memcpy(upload_[fi].mapped + cbOff, &cb, sizeof(CBObj));
 
 		list_->SetGraphicsRootConstantBufferView(1, upload_[fi].buffer->GetGPUVirtualAddress() + cbOff);
+
+		// ★追加: ボーン定数バッファ (b3 -> Parameter[4])
+		if (boneCBAddr != 0) {
+			list_->SetGraphicsRootConstantBufferView(4, boneCBAddr);
+		}
+
 		list_->IASetVertexBuffers(0, 1, &subMesh.vbView);
 		list_->IASetIndexBuffer(&subMesh.ibView);
 		list_->SetGraphicsRootDescriptorTable(3, textures_[texH].srvGpu);
@@ -652,7 +709,8 @@ void Renderer::DrawNodeRecursive(const Node& node, const Matrix4x4& parentMat, c
 	}
 
 	for (const auto& child : node.children) {
-		DrawNodeRecursive(child, currentMat, mesh, texH, mulColor);
+		// スキニング時は currentMat は親子関係計算に使われるが、Draw時のWorldには影響させない
+		DrawNodeRecursive(child, currentMat, mesh, texH, mulColor, boneCBAddr, objectWorldMat);
 	}
 }
 
@@ -673,7 +731,19 @@ void Renderer::DrawMesh(MeshHandle meshH, TextureHandle texH, const Transform& t
 	list_->SetGraphicsRootConstantBufferView(0, cbFrameAddr_);
 	list_->SetGraphicsRootConstantBufferView(2, cbLightAddr_);
 
-	DrawNodeRecursive(mesh.rootNode, tr.ToMatrix(), mesh, texH, mulColor);
+	// ★追加: BoneCBのアップロード
+	D3D12_GPU_VIRTUAL_ADDRESS boneCBAddr = 0;
+	if (!mesh.bones.empty()) {
+		const uint32_t fi = window_->FrameIndex();
+		const uint32_t off = upload_[fi].Allocate(sizeof(BoneCB), 256);
+		if (off != UINT32_MAX) {
+			std::memcpy(upload_[fi].mapped + off, &mesh.boneCBData, sizeof(BoneCB));
+			boneCBAddr = upload_[fi].buffer->GetGPUVirtualAddress() + off;
+		}
+	}
+
+	// ★修正: オブジェクトのWorld行列も渡す
+	DrawNodeRecursive(mesh.rootNode, tr.ToMatrix(), mesh, texH, mulColor, boneCBAddr, tr.ToMatrix());
 }
 
 ComPtr<ID3DBlob> Renderer::CompileShader(const char* src, const char* entry, const char* target) {
@@ -705,15 +775,54 @@ ComPtr<ID3DBlob> Renderer::CompileShaderFromFile(const wchar_t* filePath, const 
 
 bool Renderer::InitPipelines() {
 	{
+		// ★修正: Skinning対応頂点シェーダー
 		static const char* kVS3D = R"(
 cbuffer CBFrame : register(b0) { row_major float4x4 gView; row_major float4x4 gProj; row_major float4x4 gViewProj; float3 gCamPos; float pad0; };
-cbuffer CBObj : register(b1) { row_major float4x4 gWorld; row_major float4x4 gWorldInvT; float4 gColor; };
-struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float4 col : COLOR; };
-struct VSOut { float4 svpos : SV_POSITION; float3 worldPos: TEXCOORD0; float3 normal : TEXCOORD1; float2 uv : TEXCOORD2; float4 col : TEXCOORD3; };
+cbuffer CBObj   : register(b1) { row_major float4x4 gWorld; row_major float4x4 gWorldInvT; float4 gColor; int gIsSkinned; float3 pad1; };
+cbuffer CBBone  : register(b3) { row_major float4x4 gBones[256]; };
+
+struct VSIn { 
+    float3 pos : POSITION; 
+    float3 nrm : NORMAL; 
+    float2 uv : TEXCOORD0; 
+    float4 col : COLOR; 
+    float4 weights : WEIGHTS; 
+    int4 indices : INDICES;
+};
+
+struct VSOut { 
+    float4 svpos : SV_POSITION; 
+    float3 worldPos: TEXCOORD0; 
+    float3 normal : TEXCOORD1; 
+    float2 uv : TEXCOORD2; 
+    float4 col : TEXCOORD3; 
+};
+
 VSOut main(VSIn v) { 
-    VSOut o; float4 wp = mul(float4(v.pos, 1), gWorld); o.worldPos = wp.xyz; 
-    o.normal = normalize(mul(v.nrm, (float3x3)gWorldInvT)); 
-    float4 vp = mul(wp, gView); o.svpos = mul(vp, gProj); o.uv = v.uv; o.col = v.col; 
+    VSOut o; 
+    
+    float4 localPos = float4(v.pos, 1.0f);
+    float3 localNrm = v.nrm;
+
+    // ★スキニング計算
+    if (gIsSkinned) {
+        matrix skinMat = 
+            v.weights[0] * gBones[v.indices[0]] +
+            v.weights[1] * gBones[v.indices[1]] +
+            v.weights[2] * gBones[v.indices[2]] +
+            v.weights[3] * gBones[v.indices[3]];
+        
+        localPos = mul(float4(v.pos, 1.0f), skinMat);
+        localNrm = mul(v.nrm, (float3x3)skinMat);
+    }
+
+    float4 wp = mul(localPos, gWorld); 
+    o.worldPos = wp.xyz; 
+    o.normal = normalize(mul(localNrm, (float3x3)gWorldInvT)); 
+    float4 vp = mul(wp, gView); 
+    o.svpos = mul(vp, gProj); 
+    o.uv = v.uv; 
+    o.col = v.col; 
     return o; 
 }
 )";
@@ -721,15 +830,18 @@ VSOut main(VSIn v) {
 Texture2D gTex : register(t0); SamplerState gSmp : register(s0);
 cbuffer CBFrame : register(b0) { row_major float4x4 gView; row_major float4x4 gProj; row_major float4x4 gViewProj; float3 gCamPos; float pad0; };
 cbuffer CBObj : register(b1) { row_major float4x4 gWorld; row_major float4x4 gWorldInvT; float4 gColor; };
+
 struct DirLight { float3 dir; float pad0; float3 color; float pad1; uint enabled; float3 pad2; };
 struct PointLight { float3 pos; float pad0; float3 color; float range; float3 atten; float pad1; uint enabled; float3 pad2; };
 struct SpotLight { float3 pos; float pad0; float3 dir; float range; float3 color; float inner; float3 atten; float outer; uint enabled; float3 pad2; };
 struct AreaLight { float3 pos; float pad0; float3 color; float range; float3 right; float halfWidth; float3 up; float halfHeight; float3 dir; float pad1; float3 atten; float pad2; uint enabled; float3 pad3; };
+
 #define MAX_DIR 1
 #define MAX_POINT 4
 #define MAX_SPOT 4
 #define MAX_AREA 4
 cbuffer CBLight : register(b2) { float3 gAmbientColor; float padA0; DirLight gDir[MAX_DIR]; PointLight gPoint[MAX_POINT]; SpotLight gSpot[MAX_SPOT]; AreaLight gArea[MAX_AREA]; };
+
 float GetAttenuation(float3 atten, float d) { return 1.0 / (atten.x + atten.y * d + atten.z * d * d); }
 float3 BlinnPhong(float3 L, float3 V, float3 N, float3 C, float3 A) {
     float NdotL = max(dot(N, L), 0.0); float3 diff = A * C * NdotL;
@@ -745,7 +857,9 @@ float3 CalcAreaLight(AreaLight L, float3 wPos, float3 N, float3 V, float3 A) {
 	float3 lDir = normalize(lightDirVec); float att = GetAttenuation(L.atten, d);
 	return BlinnPhong(lDir, V, N, L.color, A) * att;
 }
+
 struct VSOut { float4 svpos : SV_POSITION; float3 worldPos: TEXCOORD0; float3 normal : TEXCOORD1; float2 uv : TEXCOORD2; float4 col : TEXCOORD3; };
+
 float4 main(VSOut v) : SV_TARGET {
     float4 tex = gTex.Sample(gSmp, v.uv); 
     float3 albedo = tex.rgb * gColor.rgb * v.col.rgb; 
@@ -762,19 +876,28 @@ float4 main(VSOut v) : SV_TARGET {
 		auto ps = CompileShader(kPS3D, "main", "ps_5_0");
 		if (!vs || !ps)
 			return false;
+
+		// ★修正: Input Layout に WEIGHTS, INDICES を追加
 		D3D12_INPUT_ELEMENT_DESC layout[] = {
 		    {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 		    {"NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 		    {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 		    {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		    {"WEIGHTS",  0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		    {"INDICES",  0, DXGI_FORMAT_R32G32B32A32_SINT,  0, 64, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 		};
+
 		CD3DX12_DESCRIPTOR_RANGE rangeSRV;
 		rangeSRV.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
-		CD3DX12_ROOT_PARAMETER params[4]{};
-		params[0].InitAsConstantBufferView(0);
-		params[1].InitAsConstantBufferView(1);
-		params[2].InitAsConstantBufferView(2);
-		params[3].InitAsDescriptorTable(1, &rangeSRV, D3D12_SHADER_VISIBILITY_PIXEL);
+
+		// ★修正: RootSignature に Bones(b3) を追加
+		CD3DX12_ROOT_PARAMETER params[5]{};
+		params[0].InitAsConstantBufferView(0);                                        // b0
+		params[1].InitAsConstantBufferView(1);                                        // b1
+		params[2].InitAsConstantBufferView(2);                                        // b2
+		params[3].InitAsDescriptorTable(1, &rangeSRV, D3D12_SHADER_VISIBILITY_PIXEL); // t0
+		params[4].InitAsConstantBufferView(3);                                        // b3 (Bones)
+
 		CD3DX12_STATIC_SAMPLER_DESC samp(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
 		CD3DX12_ROOT_SIGNATURE_DESC rsDesc;
 		rsDesc.Init(_countof(params), params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
@@ -792,7 +915,7 @@ float4 main(VSOut v) : SV_TARGET {
 		pso.SampleDesc.Count = 1;
 		pso.SampleMask = UINT_MAX;
 		pso.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-		pso.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+		pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
 		D3D12_BLEND_DESC blend = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
 		blend.RenderTarget[0].BlendEnable = TRUE;
 		blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
@@ -803,12 +926,68 @@ float4 main(VSOut v) : SV_TARGET {
 		pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
 		dev_->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pso3D_));
 	}
-	// PostProcess初期化
+	{
+		static const char* kVS2D =
+		    R"(cbuffer CBSprite : register(b0) { float4x4 gMVP; float4 gColor; }; struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; }; struct VSOut { float4 svpos : SV_POSITION; float2 uv : TEXCOORD0; }; VSOut main(VSIn v) { VSOut o; o.svpos = mul(float4(v.pos, 0, 1), gMVP); o.uv = v.uv; return o; })";
+		static const char* kPS2D =
+		    R"(Texture2D gTex : register(t0); SamplerState gSmp : register(s0); cbuffer CBSprite : register(b0) { float4x4 gMVP; float4 gColor; }; float4 main(float4 svpos:SV_POSITION, float2 uv:TEXCOORD0) : SV_TARGET { return gTex.Sample(gSmp, uv) * gColor; })";
+		auto vs2d = CompileShader(kVS2D, "main", "vs_5_0");
+		auto ps2d = CompileShader(kPS2D, "main", "ps_5_0");
+		if (!vs2d || !ps2d)
+			return false;
+
+		CD3DX12_DESCRIPTOR_RANGE rangeSRV;
+		rangeSRV.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
+		CD3DX12_ROOT_PARAMETER params[2]{};
+		params[0].InitAsConstantBufferView(0);
+		params[1].InitAsDescriptorTable(1, &rangeSRV, D3D12_SHADER_VISIBILITY_PIXEL);
+
+		CD3DX12_STATIC_SAMPLER_DESC samp(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+		CD3DX12_ROOT_SIGNATURE_DESC rsDesc;
+		rsDesc.Init(_countof(params), params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+
+		ComPtr<ID3DBlob> sig, err;
+		D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+		dev_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSig2D_));
+
+		D3D12_INPUT_ELEMENT_DESC layout[] = {
+		    {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		    {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		};
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+		pso.pRootSignature = rootSig2D_.Get();
+		pso.VS = {vs2d->GetBufferPointer(), vs2d->GetBufferSize()};
+		pso.PS = {ps2d->GetBufferPointer(), ps2d->GetBufferSize()};
+		pso.InputLayout = {layout, _countof(layout)};
+		pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pso.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pso.NumRenderTargets = 1;
+		pso.SampleDesc.Count = 1;
+		pso.SampleMask = UINT_MAX;
+
+		pso.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+		auto blend = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+		blend.RenderTarget[0].BlendEnable = TRUE;
+		blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+		blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+		blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+		blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+		blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+		blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+		blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pso.BlendState = blend;
+
+		pso.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+		pso.DepthStencilState.DepthEnable = FALSE;
+		pso.DSVFormat = DXGI_FORMAT_UNKNOWN;
+
+		dev_->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pso2D_));
+	}
 	InitPostProcess_();
 	return true;
 }
 
-// InitPostProcess_実装
 bool Renderer::InitPostProcess_() {
 	{
 		const UINT W = Engine::WindowDX::kW;
@@ -860,17 +1039,21 @@ bool Renderer::InitPostProcess_() {
 			ps = CompileShader(kPSPP, "main", "ps_5_0");
 		if (!vs || !ps)
 			return false;
+
 		CD3DX12_DESCRIPTOR_RANGE rangeSRV;
 		rangeSRV.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
 		CD3DX12_ROOT_PARAMETER params[2]{};
 		params[0].InitAsConstantBufferView(0);
 		params[1].InitAsDescriptorTable(1, &rangeSRV, D3D12_SHADER_VISIBILITY_PIXEL);
+
 		CD3DX12_STATIC_SAMPLER_DESC samp(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
-		CD3DX12_ROOT_SIGNATURE_DESC rs{};
-		rs.Init(_countof(params), params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+		CD3DX12_ROOT_SIGNATURE_DESC rsDesc;
+		rsDesc.Init(_countof(params), params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+
 		ComPtr<ID3DBlob> sig, err;
-		D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+		D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
 		dev_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSigPP_));
+
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
 		pso.pRootSignature = rootSigPP_.Get();
 		pso.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -880,11 +1063,23 @@ bool Renderer::InitPostProcess_() {
 		pso.NumRenderTargets = 1;
 		pso.SampleDesc.Count = 1;
 		pso.SampleMask = UINT_MAX;
+
 		pso.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-		pso.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+		auto blend = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+		blend.RenderTarget[0].BlendEnable = TRUE;
+		blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+		blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+		blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+		blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+		blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+		blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+		blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pso.BlendState = blend;
+
 		pso.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
 		pso.DepthStencilState.DepthEnable = FALSE;
 		pso.DSVFormat = DXGI_FORMAT_UNKNOWN;
+
 		dev_->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&psoPP_));
 	}
 	return true;
@@ -893,16 +1088,22 @@ bool Renderer::InitPostProcess_() {
 void Renderer::DrawSprite(TextureHandle texH, const SpriteDesc& s) {
 	if (texH == 0 || texH >= textures_.size())
 		return;
+
 	const float W = (float)Engine::WindowDX::kW;
 	const float H = (float)Engine::WindowDX::kH;
 	const uint32_t fi = window_->FrameIndex();
+
 	ID3D12DescriptorHeap* heaps[] = {srvHeap_};
 	list_->SetDescriptorHeaps(1, heaps);
+
 	list_->SetPipelineState(pso2D_.Get());
 	list_->SetGraphicsRootSignature(rootSig2D_.Get());
+
 	list_->RSSetViewports(1, &viewport_);
 	list_->RSSetScissorRects(1, &scissor_);
+
 	list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)
@@ -914,25 +1115,32 @@ void Renderer::DrawSprite(TextureHandle texH, const SpriteDesc& s) {
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+
 	CBSprite cb{};
 	cb.mvp = Matrix4x4::Identity();
 	cb.color[0] = s.color.x;
 	cb.color[1] = s.color.y;
 	cb.color[2] = s.color.z;
 	cb.color[3] = s.color.w;
+
 	const uint32_t cbOff = upload_[fi].Allocate(sizeof(CBSprite), 256);
 	if (cbOff == UINT32_MAX)
 		return;
+
 	std::memcpy(upload_[fi].mapped + cbOff, &cb, sizeof(CBSprite));
 	list_->SetGraphicsRootConstantBufferView(0, upload_[fi].buffer->GetGPUVirtualAddress() + cbOff);
+
 	auto ToNDCX = [&](float x) { return (x / W) * 2.0f - 1.0f; };
 	auto ToNDCY = [&](float y) { return 1.0f - (y / H) * 2.0f; };
+
 	const float cx = s.x + s.w * 0.5f;
 	const float cy = s.y + s.h * 0.5f;
+
 	struct V {
 		float x, y;
 		float u, v;
 	};
+
 	auto Rot = [&](float x, float y) {
 		float px = x - cx;
 		float py = y - cy;
@@ -942,34 +1150,46 @@ void Renderer::DrawSprite(TextureHandle texH, const SpriteDesc& s) {
 		float ry = px * si + py * c;
 		return std::pair<float, float>(cx + rx, cy + ry);
 	};
+
 	auto P = [&](float sx, float sy) {
 		auto [rx, ry] = Rot(sx, sy);
 		return std::pair<float, float>(ToNDCX(rx), ToNDCY(ry));
 	};
+
 	const float x0 = s.x;
 	const float y0 = s.y;
 	const float x1 = s.x + s.w;
 	const float y1 = s.y + s.h;
+
 	auto p00 = P(x0, y0);
 	auto p10 = P(x1, y0);
 	auto p01 = P(x0, y1);
 	auto p11 = P(x1, y1);
+
+	const float u0 = 0.0f, v0 = 0.0f;
+	const float u1 = 1.0f, v1 = 1.0f;
+
 	V vtx[6] = {
-	    {p00.first, p00.second, 0, 0},
-        {p10.first, p10.second, 1, 0},
-        {p01.first, p01.second, 0, 1},
-        {p01.first, p01.second, 0, 1},
-        {p10.first, p10.second, 1, 0},
-        {p11.first, p11.second, 1, 1},
+	    {p00.first, p00.second, u0, v0},
+        {p10.first, p10.second, u1, v0},
+        {p01.first, p01.second, u0, v1},
+
+	    {p01.first, p01.second, u0, v1},
+        {p10.first, p10.second, u1, v0},
+        {p11.first, p11.second, u1, v1},
 	};
+
 	const uint32_t vbOff = upload_[fi].Allocate(sizeof(vtx), 16);
 	if (vbOff == UINT32_MAX)
 		return;
+
 	std::memcpy(upload_[fi].mapped + vbOff, vtx, sizeof(vtx));
+
 	D3D12_VERTEX_BUFFER_VIEW vbv{};
 	vbv.BufferLocation = upload_[fi].buffer->GetGPUVirtualAddress() + vbOff;
 	vbv.SizeInBytes = sizeof(vtx);
 	vbv.StrideInBytes = sizeof(V);
+
 	list_->IASetVertexBuffers(0, 1, &vbv);
 	list_->SetGraphicsRootDescriptorTable(1, textures_[texH].srvGpu);
 	list_->DrawInstanced(6, 1, 0, 0);
