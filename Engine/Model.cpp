@@ -210,7 +210,7 @@ ModelData Model::LoadModelFile(const std::string& dir, const std::string& file) 
 		modelData.meshes.push_back(meshData);
 	}
 
-	// 2. Material
+	// 2. Material Parsing
 	if (scene->HasMaterials()) {
 		for (unsigned int i = 0; i < scene->mNumMaterials; ++i) {
 			aiMaterial* mat = scene->mMaterials[i];
@@ -219,19 +219,28 @@ ModelData Model::LoadModelFile(const std::string& dir, const std::string& file) 
 				aiString str;
 				mat->GetTexture(aiTextureType_DIFFUSE, 0, &str);
 				mData.textureFilePath = dir + "/" + str.C_Str();
+
+				// ★追加: サンプラー設定 (Wrap/Clamp) の読み取り
+				aiTextureMapMode mapMode = aiTextureMapMode_Wrap;
+				if (mat->Get(AI_MATKEY_MAPPINGMODE_U(aiTextureType_DIFFUSE, 0), mapMode) == AI_SUCCESS) {
+					if (mapMode == aiTextureMapMode_Clamp) {
+						mData.addressMode = 1; // Clamp
+					} else {
+						mData.addressMode = 0; // Wrap
+					}
+				}
 			}
 			modelData.materials.push_back(mData);
 		}
 	}
 
-	// 3. Animation
+	// 3. Animation Parsing
 	if (scene->HasAnimations()) {
 		for (unsigned int i = 0; i < scene->mNumAnimations; ++i) {
 			aiAnimation* aiAnim = scene->mAnimations[i];
 			Animation anim;
 			anim.name = aiAnim->mName.C_Str();
 			anim.duration = (float)aiAnim->mDuration;
-			// ★修正: glTFなど秒単位(Ticks=0)の場合は、25ではなく1.0を採用する
 			anim.ticksPerSecond = (float)aiAnim->mTicksPerSecond != 0 ? (float)aiAnim->mTicksPerSecond : 1.0f;
 
 			for (unsigned int c = 0; c < aiAnim->mNumChannels; ++c) {

@@ -190,7 +190,7 @@ void ImGuiLayer::ShowEditorUI(D3D12_GPU_DESCRIPTOR_HANDLE sceneTextureHandle, Ga
 				world->CreateObject(Game::ObjectType::PointLight, {0, 2, 0});
 			if (ImGui::MenuItem("Create Spot Light"))
 				world->CreateObject(Game::ObjectType::SpotLight, {0, 5, 0});
-			// ★追加: Area Light
+			// Area Light
 			if (ImGui::MenuItem("Create Area Light"))
 				world->CreateObject(Game::ObjectType::AreaLight, {0, 5, 0});
 			ImGui::EndMenu();
@@ -397,10 +397,9 @@ void ImGuiLayer::ShowEditorUI(D3D12_GPU_DESCRIPTOR_HANDLE sceneTextureHandle, Ga
 							obj.lightOuterCos = cosf(DirectX::XMConvertToRadians(outerDeg));
 						}
 					}
-					// ★追加: AreaLight用サイズUI
+					// AreaLight用サイズUI
 					if (type == Game::ObjectType::AreaLight) {
 						bool szChanged = ImGui::DragFloat2("Size (W, H)", &obj.lightSize.x, 0.1f, 0.1f, 100.0f);
-						// エリアライトはTransformのスケールをサイズと同期させるとわかりやすい
 						if (szChanged) {
 							obj.transform.scale = {obj.lightSize.x, obj.lightSize.y, 0.1f};
 						}
@@ -439,6 +438,26 @@ void ImGuiLayer::ShowEditorUI(D3D12_GPU_DESCRIPTOR_HANDLE sceneTextureHandle, Ga
 							}
 						}
 						ImGui::EndCombo();
+					}
+
+					ImGui::Separator();
+					ImGui::Text("Texture Settings");
+
+					// サンプラー設定の切り替えUI
+					int currentMode = Renderer::GetInstance()->GetMeshAddressMode(obj.meshHandle);
+					int newMode = currentMode;
+					ImGui::RadioButton("Wrap (Repeat)", &newMode, 0);
+					ImGui::SameLine();
+					ImGui::RadioButton("Clamp (Stretch)", &newMode, 1);
+					if (newMode != currentMode) {
+						Renderer::GetInstance()->SetMeshAddressMode(obj.meshHandle, newMode);
+					}
+
+					// ★追加: UV Tiling UI
+					// これがないとUVが1.0のままなのでWrap/Clampの違いが見えません
+					Vector2 uvScale = Renderer::GetInstance()->GetMeshUVScale(obj.meshHandle);
+					if (ImGui::DragFloat2("UV Tiling", &uvScale.x, 0.1f, 0.1f, 100.0f)) {
+						Renderer::GetInstance()->SetMeshUVScale(obj.meshHandle, uvScale);
 					}
 				}
 			}

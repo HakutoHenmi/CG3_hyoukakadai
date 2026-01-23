@@ -2,7 +2,7 @@
 #pragma once
 
 #include <cstdint>
-#include <functional> // DrawSkeletonのlambda再帰で使用
+#include <functional>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -90,7 +90,7 @@ public:
 	static constexpr int kMaxPointLights = 4;
 	static constexpr int kMaxSpotLights = 4;
 	static constexpr int kMaxAreaLights = 4;
-	// ★追加: 最大ボーン数
+	// 最大ボーン数
 	static constexpr int kMaxBones = 256;
 
 #ifdef _MSC_VER
@@ -107,7 +107,7 @@ public:
 		AreaLight areaLights[kMaxAreaLights];
 	};
 
-	// ★追加: ボーン行列用定数バッファ
+	// ボーン行列用定数バッファ
 	struct alignas(256) BoneCB {
 		Matrix4x4 bones[kMaxBones];
 	};
@@ -133,20 +133,23 @@ public:
 		D3D12_INDEX_BUFFER_VIEW ibView{};
 		uint32_t indexCount = 0;
 		int materialIndex = 0;
-		// ★追加: スキニングが必要かどうかのフラグ
+		// スキニングが必要かどうかのフラグ
 		bool isSkinned = false;
+		// テクスチャサンプラーモード (0:Wrap, 1:Clamp)
+		int addressMode = 0;
+		// ★追加: UVタイリングスケール (デフォルト 1.0)
+		Vector2 uvScale = {1.0f, 1.0f};
 	};
 
 	struct Node {
 		std::string name;
 		Matrix4x4 localMatrix;   // 現在のローカル行列
-		Matrix4x4 globalMatrix;  // ★追加: 現在のグローバル行列（アニメーション計算用）
+		Matrix4x4 globalMatrix;  // 現在のグローバル行列（アニメーション計算用）
 		Matrix4x4 defaultMatrix; // 初期ポーズ
 		std::vector<int> subMeshIndices;
 		std::vector<Node> children;
 	};
 
-	// ★修正: アラインメント警告 C4324 を抑制
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)
@@ -155,7 +158,7 @@ public:
 		std::vector<SubMesh> subMeshes;
 		Node rootNode;
 		std::vector<Engine::Animation> animations;
-		// ★追加: スキニング情報
+		// スキニング情報
 		std::vector<Engine::BoneInfo> bones;
 		std::map<std::string, int> boneMapping;
 		BoneCB boneCBData; // 現在のフレームのボーン行列
@@ -194,10 +197,18 @@ public:
 	void UpdateModelAnimation(MeshHandle meshHandle, float time, bool loop = true, int animIndex = 0);
 
 	void DrawMesh(MeshHandle mesh, TextureHandle texture, const Transform& transform, const Vector4& mulColor);
-	// ★追加: デバッグ用スケルトン描画
+	// デバッグ用スケルトン描画
 	void DrawSkeleton(MeshHandle mesh, const Transform& transform);
 
 	void DrawSprite(TextureHandle texture, const SpriteDesc& sprite);
+
+	// エディターからの変更用アクセサ
+	void SetMeshAddressMode(MeshHandle mesh, int mode);
+	int GetMeshAddressMode(MeshHandle mesh);
+
+	// ★追加: UVスケール変更用アクセサ
+	void SetMeshUVScale(MeshHandle mesh, const Vector2& scale);
+	Vector2 GetMeshUVScale(MeshHandle mesh);
 
 private:
 	struct Texture {
@@ -223,13 +234,12 @@ private:
 	bool InitPostProcess_();
 	void WaitGPU();
 
-	// ★変更: BoneCBのアドレスとオブジェクトのワールド行列を受け取るように引数追加
 	void DrawNodeRecursive(
 	    const Node& node, const Matrix4x4& parentMat, const Mesh& mesh, TextureHandle texH, const Vector4& mulColor, D3D12_GPU_VIRTUAL_ADDRESS boneCBAddr, const Matrix4x4& objectWorldMat);
 
 	void UpdateNodeRecursive(Node& node, const Matrix4x4& parentMat, const Engine::Animation& anim, float time);
 
-	// ★追加: ボーン行列計算用ヘルパー
+	// ボーン行列計算用ヘルパー
 	void ComputeBoneMatrices(Mesh& mesh, const Node& node);
 
 private:

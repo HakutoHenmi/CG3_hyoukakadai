@@ -4,7 +4,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
-#include <functional> // ★追加: DrawSkeleton用
+#include <functional>
 #include <numeric>
 
 #include <DirectXMath.h>
@@ -475,18 +475,28 @@ Renderer::TextureHandle Renderer::LoadTexture2D(const std::string& filePath, boo
 		cl->Close();
 		ID3D12CommandList* lists[] = {cl.Get()};
 		queue_->ExecuteCommandLists(1, lists);
+
+		// ★修正: Fence作成
 		static ComPtr<ID3D12Fence> fence;
 		static HANDLE fenceEvent = nullptr;
 		static UINT64 fenceValue = 0;
 		if (!fence) {
 			dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+			// ★修正: fenceEventを作成し、NULLチェックを行う
 			fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+			if (!fenceEvent) {
+				// エラーハンドリング (ここでは簡易的にreturn)
+				return 0;
+			}
 		}
 		fenceValue++;
 		queue_->Signal(fence.Get(), fenceValue);
 		if (fence->GetCompletedValue() < fenceValue) {
 			fence->SetEventOnCompletion(fenceValue, fenceEvent);
-			WaitForSingleObject(fenceEvent, INFINITE);
+			// ★修正: fenceEventが有効な場合のみWaitする (C6387対応)
+			if (fenceEvent) {
+				WaitForSingleObject(fenceEvent, INFINITE);
+			}
 		}
 	}
 	const uint32_t idx = AllocateSrvIndex();
@@ -530,14 +540,21 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 		return 0;
 
 	Mesh mesh{};
-	// ★追加: ボーン有無チェック
+	// ボーン有無チェック
 	bool hasBones = !md.bones.empty();
 
 	for (const auto& srcMesh : md.meshes) {
 		SubMesh sm{};
 		sm.materialIndex = srcMesh.materialIndex;
 		sm.indexCount = (uint32_t)srcMesh.indices.size();
-		sm.isSkinned = hasBones; // ★セット
+		sm.isSkinned = hasBones;
+		// UVスケール初期化
+		sm.uvScale = {1.0f, 1.0f};
+
+		// マテリアルからサンプラー設定 (Wrap/Clamp) をコピー
+		if (srcMesh.materialIndex >= 0 && srcMesh.materialIndex < (int)md.materials.size()) {
+			sm.addressMode = md.materials[srcMesh.materialIndex].addressMode;
+		}
 
 		struct V3D {
 			float p[3];
@@ -564,7 +581,7 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 			vd.c[2] = v.color.z;
 			vd.c[3] = v.color.w;
 
-			// ★ウェイトとインデックスのコピー
+			// ウェイトとインデックスのコピー
 			for (int k = 0; k < 4; ++k) {
 				vd.w[k] = v.weights[k];
 				vd.i[k] = v.boneIndices[k];
@@ -607,7 +624,7 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 	ConvertNode(md.rootNode, mesh.rootNode);
 	mesh.animations = md.animations;
 
-	// ★追加: ボーン情報コピー
+	// ボーン情報コピー
 	mesh.bones = md.bones;
 	mesh.boneMapping = md.boneMapping;
 
@@ -617,7 +634,7 @@ Renderer::MeshHandle Renderer::LoadObjMesh(const std::string& objFilePath) {
 	return handle;
 }
 
-// ★追加: デバッグ表示用のスケルトン描画
+// デバッグ表示用のスケルトン描画
 void Renderer::DrawSkeleton(MeshHandle meshH, const Transform& transform) {
 	if (meshH == 0 || meshH >= meshes_.size())
 		return;
@@ -660,20 +677,22 @@ void Renderer::DrawNodeRecursive(
 #pragma warning(push)
 #pragma warning(disable : 4324)
 #endif
+		// CBObj に gUVScale を追加
 		struct alignas(256) CBObj {
 			Matrix4x4 world;
 			Matrix4x4 worldInvT;
 			float color[4];
-			// ★追加: スキニングフラグ
 			int isSkinned;
-			float pad[3];
+			int addressMode;
+			Vector2 uvScale;
+			// パディング調整不要 (4+4+8 = 16バイトでアラインメントOK)
 		};
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
 		CBObj cb{};
 
-		// ★スキニング時はオブジェクト全体のワールド行列を使用し、頂点はボーンで変形させる
+		// スキニング時はオブジェクト全体のワールド行列を使用し、頂点はボーンで変形させる
 		if (subMesh.isSkinned) {
 			cb.world = objectWorldMat;
 			cb.isSkinned = 1;
@@ -681,6 +700,10 @@ void Renderer::DrawNodeRecursive(
 			cb.world = currentMat;
 			cb.isSkinned = 0;
 		}
+		// サンプラーモード設定
+		cb.addressMode = subMesh.addressMode;
+		// UVスケール設定
+		cb.uvScale = subMesh.uvScale;
 
 		XMMATRIX xmWorld = M4ToXM(cb.world);
 		XMVECTOR det;
@@ -697,7 +720,7 @@ void Renderer::DrawNodeRecursive(
 
 		list_->SetGraphicsRootConstantBufferView(1, upload_[fi].buffer->GetGPUVirtualAddress() + cbOff);
 
-		// ★追加: ボーン定数バッファ (b3 -> Parameter[4])
+		// ボーン定数バッファ (b3 -> Parameter[4])
 		if (boneCBAddr != 0) {
 			list_->SetGraphicsRootConstantBufferView(4, boneCBAddr);
 		}
@@ -731,7 +754,7 @@ void Renderer::DrawMesh(MeshHandle meshH, TextureHandle texH, const Transform& t
 	list_->SetGraphicsRootConstantBufferView(0, cbFrameAddr_);
 	list_->SetGraphicsRootConstantBufferView(2, cbLightAddr_);
 
-	// ★追加: BoneCBのアップロード
+	// BoneCBのアップロード
 	D3D12_GPU_VIRTUAL_ADDRESS boneCBAddr = 0;
 	if (!mesh.bones.empty()) {
 		const uint32_t fi = window_->FrameIndex();
@@ -742,7 +765,7 @@ void Renderer::DrawMesh(MeshHandle meshH, TextureHandle texH, const Transform& t
 		}
 	}
 
-	// ★修正: オブジェクトのWorld行列も渡す
+	// オブジェクトのWorld行列も渡す
 	DrawNodeRecursive(mesh.rootNode, tr.ToMatrix(), mesh, texH, mulColor, boneCBAddr, tr.ToMatrix());
 }
 
@@ -775,10 +798,11 @@ ComPtr<ID3DBlob> Renderer::CompileShaderFromFile(const wchar_t* filePath, const 
 
 bool Renderer::InitPipelines() {
 	{
-		// ★修正: Skinning対応頂点シェーダー
+		// Skinning & Sampler対応頂点シェーダー / ピクセルシェーダー
+		// CBObj 定義に gUVScale を追加
 		static const char* kVS3D = R"(
 cbuffer CBFrame : register(b0) { row_major float4x4 gView; row_major float4x4 gProj; row_major float4x4 gViewProj; float3 gCamPos; float pad0; };
-cbuffer CBObj   : register(b1) { row_major float4x4 gWorld; row_major float4x4 gWorldInvT; float4 gColor; int gIsSkinned; float3 pad1; };
+cbuffer CBObj   : register(b1) { row_major float4x4 gWorld; row_major float4x4 gWorldInvT; float4 gColor; int gIsSkinned; int gAddressMode; float2 gUVScale; };
 cbuffer CBBone  : register(b3) { row_major float4x4 gBones[256]; };
 
 struct VSIn { 
@@ -804,7 +828,7 @@ VSOut main(VSIn v) {
     float4 localPos = float4(v.pos, 1.0f);
     float3 localNrm = v.nrm;
 
-    // ★スキニング計算
+    // スキニング計算
     if (gIsSkinned) {
         matrix skinMat = 
             v.weights[0] * gBones[v.indices[0]] +
@@ -827,9 +851,13 @@ VSOut main(VSIn v) {
 }
 )";
 		static const char* kPS3D = R"(
-Texture2D gTex : register(t0); SamplerState gSmp : register(s0);
+Texture2D gTex : register(t0); 
+SamplerState gSmpWrap : register(s0);  // Wrap用
+SamplerState gSmpClamp : register(s1); // Clamp用
+
 cbuffer CBFrame : register(b0) { row_major float4x4 gView; row_major float4x4 gProj; row_major float4x4 gViewProj; float3 gCamPos; float pad0; };
-cbuffer CBObj : register(b1) { row_major float4x4 gWorld; row_major float4x4 gWorldInvT; float4 gColor; };
+// CBObj 定義に gUVScale を追加 (VSと一致させる)
+cbuffer CBObj : register(b1) { row_major float4x4 gWorld; row_major float4x4 gWorldInvT; float4 gColor; int gIsSkinned; int gAddressMode; float2 gUVScale; };
 
 struct DirLight { float3 dir; float pad0; float3 color; float pad1; uint enabled; float3 pad2; };
 struct PointLight { float3 pos; float pad0; float3 color; float range; float3 atten; float pad1; uint enabled; float3 pad2; };
@@ -861,15 +889,24 @@ float3 CalcAreaLight(AreaLight L, float3 wPos, float3 N, float3 V, float3 A) {
 struct VSOut { float4 svpos : SV_POSITION; float3 worldPos: TEXCOORD0; float3 normal : TEXCOORD1; float2 uv : TEXCOORD2; float4 col : TEXCOORD3; };
 
 float4 main(VSOut v) : SV_TARGET {
-    float4 tex = gTex.Sample(gSmp, v.uv); 
-    float3 albedo = tex.rgb * gColor.rgb * v.col.rgb; 
+    // UVスケール適用
+    float2 scaledUV = v.uv * gUVScale;
+
+    float4 texColor;
+    if (gAddressMode == 1) {
+        texColor = gTex.Sample(gSmpClamp, scaledUV); // Clamp
+    } else {
+        texColor = gTex.Sample(gSmpWrap, scaledUV);  // Wrap
+    }
+
+    float3 albedo = texColor.rgb * gColor.rgb * v.col.rgb; 
     float3 N = normalize(v.normal); float3 V = normalize(gCamPos - v.worldPos);
     float3 finalColor = albedo * gAmbientColor;
     for(int i=0; i<MAX_DIR; ++i) if(gDir[i].enabled) finalColor += BlinnPhong(normalize(-gDir[i].dir), V, N, gDir[i].color, albedo);
     for(int i=0; i<MAX_POINT; ++i) if(gPoint[i].enabled) { float3 Lv = gPoint[i].pos - v.worldPos; float d = length(Lv); if(d < gPoint[i].range) finalColor += BlinnPhong(normalize(Lv), V, N, gPoint[i].color, albedo) * GetAttenuation(gPoint[i].atten, d); }
     for(int i=0; i<MAX_SPOT; ++i) if(gSpot[i].enabled) { float3 Lv = gSpot[i].pos - v.worldPos; float d = length(Lv); if(d < gSpot[i].range) { float3 L = normalize(Lv); float c = dot(L, normalize(-gSpot[i].dir)); float s = smoothstep(gSpot[i].outer, gSpot[i].inner, c); finalColor += BlinnPhong(L, V, N, gSpot[i].color, albedo) * GetAttenuation(gSpot[i].atten, d) * s; } }
     for(int i=0; i<MAX_AREA; ++i) if(gArea[i].enabled) finalColor += CalcAreaLight(gArea[i], v.worldPos, N, V, albedo);
-    return float4(finalColor, tex.a * gColor.a * v.col.a);
+    return float4(finalColor, texColor.a * gColor.a * v.col.a);
 }
 )";
 		auto vs = CompileShader(kVS3D, "main", "vs_5_0");
@@ -877,7 +914,7 @@ float4 main(VSOut v) : SV_TARGET {
 		if (!vs || !ps)
 			return false;
 
-		// ★修正: Input Layout に WEIGHTS, INDICES を追加
+		// Input Layout に WEIGHTS, INDICES を追加
 		D3D12_INPUT_ELEMENT_DESC layout[] = {
 		    {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 		    {"NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
@@ -890,7 +927,7 @@ float4 main(VSOut v) : SV_TARGET {
 		CD3DX12_DESCRIPTOR_RANGE rangeSRV;
 		rangeSRV.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
 
-		// ★修正: RootSignature に Bones(b3) を追加
+		// RootSignature に Bones(b3) を追加
 		CD3DX12_ROOT_PARAMETER params[5]{};
 		params[0].InitAsConstantBufferView(0);                                        // b0
 		params[1].InitAsConstantBufferView(1);                                        // b1
@@ -898,9 +935,30 @@ float4 main(VSOut v) : SV_TARGET {
 		params[3].InitAsDescriptorTable(1, &rangeSRV, D3D12_SHADER_VISIBILITY_PIXEL); // t0
 		params[4].InitAsConstantBufferView(3);                                        // b3 (Bones)
 
-		CD3DX12_STATIC_SAMPLER_DESC samp(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+		// ★修正: C6001対策でゼロ初期化を行う ({})
+		CD3DX12_STATIC_SAMPLER_DESC samplers[2]{};
+
+		// s0: Wrap (繰り返し)
+		samplers[0].Init(
+		    0, // shaderRegister (s0)
+		    D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+		    D3D12_TEXTURE_ADDRESS_MODE_WRAP, // U
+		    D3D12_TEXTURE_ADDRESS_MODE_WRAP, // V
+		    D3D12_TEXTURE_ADDRESS_MODE_WRAP  // W
+		);
+
+		// s1: Clamp (端の色を引き伸ばし)
+		samplers[1].Init(
+		    1, // shaderRegister (s1)
+		    D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+		    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, // U
+		    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, // V
+		    D3D12_TEXTURE_ADDRESS_MODE_CLAMP  // W
+		);
+
 		CD3DX12_ROOT_SIGNATURE_DESC rsDesc;
-		rsDesc.Init(_countof(params), params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+		// samplers 配列を渡す (第3引数: 1 -> 2, 第4引数: &samp -> samplers)
+		rsDesc.Init(_countof(params), params, 2, samplers, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
 		ComPtr<ID3DBlob> sig, err;
 		D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
 		dev_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSig3D_));
@@ -984,10 +1042,12 @@ float4 main(VSOut v) : SV_TARGET {
 
 		dev_->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pso2D_));
 	}
+	// ★修正: LNK2019エラー修正のため、実装済みの InitPostProcess_ を確実に呼び出す
 	InitPostProcess_();
 	return true;
 }
 
+// ★追加: リンクエラー LNK2019 を解決するための関数実装
 bool Renderer::InitPostProcess_() {
 	{
 		const UINT W = Engine::WindowDX::kW;
@@ -1193,6 +1253,42 @@ void Renderer::DrawSprite(TextureHandle texH, const SpriteDesc& s) {
 	list_->IASetVertexBuffers(0, 1, &vbv);
 	list_->SetGraphicsRootDescriptorTable(1, textures_[texH].srvGpu);
 	list_->DrawInstanced(6, 1, 0, 0);
+}
+
+// 全サブメッシュの設定を一括変更する
+void Renderer::SetMeshAddressMode(MeshHandle meshH, int mode) {
+	if (meshH == 0 || meshH >= meshes_.size())
+		return;
+	for (auto& sm : meshes_[meshH].subMeshes) {
+		sm.addressMode = mode;
+	}
+}
+
+// 現在の設定を取得する（0番目のサブメッシュを代表とする）
+int Renderer::GetMeshAddressMode(MeshHandle meshH) {
+	if (meshH == 0 || meshH >= meshes_.size())
+		return 0;
+	if (meshes_[meshH].subMeshes.empty())
+		return 0;
+	return meshes_[meshH].subMeshes[0].addressMode;
+}
+
+// UVスケール一括設定
+void Renderer::SetMeshUVScale(MeshHandle meshH, const Vector2& scale) {
+	if (meshH == 0 || meshH >= meshes_.size())
+		return;
+	for (auto& sm : meshes_[meshH].subMeshes) {
+		sm.uvScale = scale;
+	}
+}
+
+// UVスケール取得
+Vector2 Renderer::GetMeshUVScale(MeshHandle meshH) {
+	if (meshH == 0 || meshH >= meshes_.size())
+		return {1, 1};
+	if (meshes_[meshH].subMeshes.empty())
+		return {1, 1};
+	return meshes_[meshH].subMeshes[0].uvScale;
 }
 
 } // namespace Engine
