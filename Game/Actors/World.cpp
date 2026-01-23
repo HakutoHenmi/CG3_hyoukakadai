@@ -242,6 +242,11 @@ void World::Draw(Renderer* renderer) {
 			// ★アニメーション更新
 			renderer->UpdateModelAnimation(obj.meshHandle, time, true, 0);
 			renderer->DrawMesh(obj.meshHandle, obj.textureHandle, obj.transform, obj.color);
+
+			// ★追加: モデルの場合、スケルトン（ボーン）を可視化
+			if (obj.type == (uint32_t)Game::ObjectType::Model) {
+				renderer->DrawSkeleton(obj.meshHandle, obj.transform);
+			}
 		}
 	}
 }
