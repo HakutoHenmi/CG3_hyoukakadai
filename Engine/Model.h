@@ -27,6 +27,8 @@ struct VertexData {
 
 struct MaterialData {
 	std::string textureFilePath;
+	// ★追加: テクスチャサンプラー設定 (0 = Wrap/繰り返し, 1 = Clamp/端引き伸ばし)
+	int addressMode = 0;
 };
 
 struct MeshData {
